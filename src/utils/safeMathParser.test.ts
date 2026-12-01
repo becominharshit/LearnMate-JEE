@@ -102,3 +102,11 @@ test('SVG XSS sanitizer removes scripts, event handlers, foreignObject, and unsa
   assert.equal(sanitizeHexOrCssColor('#4F46E5'), '#4F46E5');
   assert.equal(sanitizeHexOrCssColor('red" onclick="alert(1)'), '#2563EB');
 });
+
+test('AST math parser evaluates scientific notation magnitudes like Avogadro number 6.022e23 cleanly', () => {
+  const avogadro = safeEvaluateMathExpression('6.022e23 * 2', 0);
+  assert.ok(avogadro !== null && Math.abs(avogadro - 1.2044e24) / 1.2044e24 < 1e-9);
+  const sinDeg = safeEvaluateMathExpression('sin(30)', 0, {}, 'deg');
+  const sinRad = safeEvaluateMathExpression('sin(pi / 6)', 0, {}, 'rad');
+  assert.ok(sinDeg !== null && sinRad !== null && Math.abs(sinDeg - sinRad) < 1e-9);
+});

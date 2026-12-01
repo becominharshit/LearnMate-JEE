@@ -333,8 +333,8 @@
       "shift": "2023 Session 1 Shift 1",
       "marksCorrect": 4,
       "marksWrong": -1,
-      "stem": "An ideal Carnot engine operates between a source at $600\\text{ K}$ and a sink at $300\\text{ K}$. Its thermal efficiency is:",
-      "options": ["$25\\%$", "$50\\%$", "$75\\%$", "$33.3\\%$"]
+      "stem": "One mole of an ideal monatomic gas ($\\gamma = 5/3$) expands isobarically when heat $Q$ is supplied. The percentage of supplied heat $Q$ converted into external work $W$ is:",
+      "options": ["$25\\%$", "$40\\%$", "$60\\%$", "$50\\%$"]
     },
     {
       "id": "pack-jm-2023-chem-1",

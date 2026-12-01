@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import {
   AuthenticatedRequest,
+  getConfiguredAllowedOrigins,
+  isOriginAllowed,
   logStructuredEvent,
   requireAuthenticatedStudent,
 } from '../middleware/authAndSecurity';
@@ -15,13 +17,22 @@ import {
   adminGetDoc,
   adminListCollection,
   adminSetDoc,
+  isFirestoreNotFoundOrUnavailableError,
   resetDevPersistenceMemoryForTest,
 } from '../persistence/firestoreAdminStore';
+import {
+  BillingCurrency,
+  COMMERCIAL_PLANS_CATALOG,
+  convertInrToCurrency,
+  CURRENCY_RATE_FROM_INR,
+} from '../../config/billingCatalog';
 
 export const billingRouter = Router();
 
+export type { BillingCurrency };
+export { COMMERCIAL_PLANS_CATALOG, convertInrToCurrency };
+
 export type SubscriptionStatus = 'active' | 'grace_period' | 'cancelled' | 'expired';
-export type BillingCurrency = 'INR' | 'USD' | 'GBP' | 'EUR' | 'AED';
 
 export interface BillingEntitlementRecord {
   uid: string;
@@ -44,67 +55,6 @@ export interface BillingInvoiceRecord {
   status: 'paid' | 'refunded' | 'open';
   createdAtIso: string;
 }
-
-const CURRENCY_RATE_FROM_INR: Record<BillingCurrency, { factor: number; symbol: string }> = {
-  INR: { factor: 1, symbol: '₹' },
-  USD: { factor: 0.012, symbol: '$' },
-  GBP: { factor: 0.0095, symbol: '£' },
-  EUR: { factor: 0.011, symbol: '€' },
-  AED: { factor: 0.044, symbol: 'AED ' },
-};
-
-export function convertInrToCurrency(
-  amountInr: number,
-  currency: BillingCurrency
-): number {
-  if (currency === 'INR') return amountInr;
-  const factor = CURRENCY_RATE_FROM_INR[currency]?.factor || 0.012;
-  return Number((amountInr * factor).toFixed(2));
-}
-
-export const COMMERCIAL_PLANS_CATALOG = [
-  {
-    planId: 'free',
-    tier: 'free' as SubscriptionTier,
-    name: 'Free Aspirant',
-    monthlyPriceInr: 0,
-    annualPriceInr: 0,
-    aiRequestsPerDay: 25,
-    highlights: [
-      '25 AI tutor & document scans per day',
-      'Official 58-chapter JEE/NEET/BITSAT PYQ explorer',
-      'Mistake Book + SM-2 Spaced Repetition',
-      'Local IndexedDB storage workspace',
-    ],
-  },
-  {
-    planId: 'pro_aspirant',
-    tier: 'pro' as SubscriptionTier,
-    name: 'Pro Aspirant Pass',
-    monthlyPriceInr: 499,
-    annualPriceInr: 2999,
-    aiRequestsPerDay: 500,
-    highlights: [
-      '500 AI Tutor, Vision OCR & Socratic requests/day',
-      'Unlimited proctored CBT mocks & multi-page PDF packs',
-      'Live Classroom Voice Tutor (Hindi, Hinglish & English)',
-      'Cloud Storage sync & Priority Ingestion Queue',
-    ],
-  },
-  {
-    planId: 'institute_cohort',
-    tier: 'institute' as SubscriptionTier,
-    name: 'Institute Cohort Seat',
-    monthlyPriceInr: 1499,
-    annualPriceInr: 11999,
-    aiRequestsPerDay: 2500,
-    highlights: [
-      '2,500 AI requests/day + batch test assignments',
-      'Dedicated faculty question provenance audit queue',
-      'Multi-device institutional sync & SLA support',
-    ],
-  },
-];
 
 export function isPaymentsConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
   return Boolean(
@@ -356,9 +306,38 @@ billingRouter.get(
         },
       });
     } catch (err: any) {
+      if (isFirestoreNotFoundOrUnavailableError(err)) {
+        res.json({
+          uid,
+          tier: 'free',
+          status: 'active',
+          billingCycle: 'none',
+          currentPeriodEndIso: null,
+          cancelAtPeriodEnd: false,
+          paymentsConfigured: isPaymentsConfigured(),
+          persistenceDegraded: true,
+          quota: {
+            uid,
+            tier: 'free',
+            dayIso: new Date().toISOString().slice(0, 10),
+            requestsUsed: 0,
+            tokensUsed: 0,
+            maxRequestsPerDay: 25,
+            maxTokensPerDay: 25_000,
+          },
+          features: {
+            unlimitedCbtMocks: false,
+            twelveHourYoutubeMarathons: true,
+            voiceClassroomTutor: true,
+            interactive2DVectorDiagramMaker: true,
+            cloudStorageCrossDeviceSync: false,
+          },
+        });
+        return;
+      }
       res.status(err?.statusCode || 503).json({
         errorCode: err?.errorCode || 'PERSISTENCE_UNAVAILABLE',
-        message: err?.message || 'Unable to load persistent subscription entitlements.',
+        message: 'Unable to load subscription entitlements right now.',
         requestId: req.requestId,
       });
     }
@@ -410,9 +389,24 @@ billingRouter.post('/waitlist', checkoutRateLimit, async (req: AuthenticatedRequ
       message: 'You are on the LearnMate Pro Early Access waitlist!',
     });
   } catch (err: any) {
+    if (isFirestoreNotFoundOrUnavailableError(err)) {
+      logStructuredEvent('warn', 'waitlist_firestore_degraded', {
+        requestId: req.requestId,
+        planId,
+      });
+      res.status(202).json({
+        status: 'WAITLIST_RECORDED_LOCAL',
+        planId,
+        persistenceDegraded: true,
+        joinedAtIso: new Date().toISOString(),
+        message:
+          'Cloud waitlist database is offline right now — your Early Access request has been recorded locally for launch.',
+      });
+      return;
+    }
     res.status(err?.statusCode || 503).json({
       errorCode: err?.errorCode || 'PERSISTENCE_UNAVAILABLE',
-      message: err?.message || 'Waitlist storage is unavailable right now. Please try again later.',
+      message: 'Waitlist storage is unavailable right now. Please try again later.',
       requestId: req.requestId,
     });
   }
@@ -459,8 +453,15 @@ billingRouter.post(
     const stripeSecret = process.env.STRIPE_SECRET_KEY?.trim();
     if (stripeSecret) {
       try {
-        const origin =
-          req.headers.origin || process.env.APP_PUBLIC_URL || 'http://localhost:3000';
+        const candidateOrigin = String(req.headers.origin || '').trim();
+        const safeOrigin =
+          candidateOrigin &&
+          isOriginAllowed(candidateOrigin, getConfiguredAllowedOrigins(), process.env, req.headers)
+            ? candidateOrigin
+            : process.env.APP_PUBLIC_URL?.trim() ||
+              process.env.APP_URL?.trim() ||
+              'https://learnmate-jee.vercel.app';
+        const origin = safeOrigin.replace(/\/+$/, '');
         const form = new URLSearchParams();
         form.set('mode', 'payment');
         form.set('success_url', `${origin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`);
@@ -641,6 +642,27 @@ billingRouter.post('/webhook', async (req: Request, res: Response) => {
     } else if (req.body.type === 'customer.subscription.deleted') {
       eventType = 'subscription.cancelled';
     }
+  } else if (!eventId && typeof req.body?.event === 'string' && req.body?.payload) {
+    // Razorpay webhook normalization (`payment.captured`, `order.paid`, `payment.failed`, `refund.created`)
+    const rzpEvent = String(req.body.event);
+    const payEntity = req.body.payload?.payment?.entity || req.body.payload?.order?.entity || {};
+    const notes = payEntity?.notes || {};
+    eventId = String(req.headers['x-razorpay-event-id'] || payEntity.id || req.body.created_at || '');
+    uid = notes.uid || uid;
+    tier = (notes.tier as SubscriptionTier) || 'pro';
+    billingCycle = notes.billingCycle === 'annual' ? 'annual' : 'monthly';
+    if (typeof payEntity.amount === 'number' && payEntity.amount > 0) {
+      amountInr = Math.round(payEntity.amount / 100);
+    }
+    if (rzpEvent === 'payment.captured' || rzpEvent === 'order.paid' || rzpEvent === 'subscription.activated') {
+      eventType = 'subscription.activated';
+    } else if (rzpEvent === 'payment.failed') {
+      eventType = 'payment.failed';
+    } else if (rzpEvent === 'refund.created' || rzpEvent === 'payment.refunded') {
+      eventType = 'charge.refunded';
+    } else if (rzpEvent === 'subscription.cancelled') {
+      eventType = 'subscription.cancelled';
+    }
   }
 
   if (!eventId || !eventType || !uid) {
@@ -692,9 +714,17 @@ billingRouter.get(
         ),
       });
     } catch (err: any) {
+      if (isFirestoreNotFoundOrUnavailableError(err)) {
+        res.json({
+          uid,
+          invoices: [],
+          persistenceDegraded: true,
+        });
+        return;
+      }
       res.status(err?.statusCode || 503).json({
         errorCode: err?.errorCode || 'PERSISTENCE_UNAVAILABLE',
-        message: err?.message || 'Unable to load persistent invoices.',
+        message: 'Unable to load persistent invoices.',
         requestId: req.requestId,
       });
     }

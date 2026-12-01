@@ -38,6 +38,8 @@ import {
   Square,
   Sparkles,
   Check,
+  CheckCircle2,
+  Loader2,
 } from 'lucide-react';
 import {
   evaluateMathFunction,
@@ -66,25 +68,32 @@ import {
   extractScannedPdfPagesViaOcr,
   apiFetchWithAuth,
   ingestYouTubeOnServer,
-  reportQuestionIssueOnServer,
   verifySinglePyqAnswerOnServer,
 } from '../services/workspaceService';
-import { wsUrl } from '../config/apiConfig';
+import { apiUrl, wsUrl } from '../config/apiConfig';
 import {
   getDaysToJeeMain2027Session1,
   GLOBAL_PPP_PRICING,
   SupportedCurrency,
 } from '../config/examSpecs';
-import { CBT_MOCK_QUESTIONS } from '../data/jeeInitialContent';
+import { fetchStrippedPyqPack } from '../services/pyqBankClient';
+import { canonicalizeNtaChapter } from '../utils/jeeEngine';
 import {
   googleSignIn,
   getWorkspaceAccessToken,
+  getCurrentActiveUid,
   registerActiveVoiceSocket,
   getFirebaseIdToken,
 } from '../firebase';
 import { LegalModalTabId } from './LandingAndAuth';
 import { MathRichText } from './MathRichText';
 import { speakWithLocaleVoice } from '../utils/speechVoice';
+import { ambientSoundEngine, AmbientSoundscapeId } from '../utils/ambientSoundEngine';
+import {
+  isAllowedRasterImageFile,
+  PDF_AND_RASTER_ACCEPT,
+  RASTER_IMAGE_ACCEPT,
+} from '../utils/rasterUploadGuard';
 
 // ============================================================================
 // 1. Add Material Modal (Clean Zero-State + Auto Subject/Chapter Detection + Up to 12-Hour YouTube Marathon + Handwritten OCR)
@@ -110,7 +119,7 @@ interface AddMaterialModalProps {
 
 export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
   isOpen,
-  initialTab = 'youtube',
+  initialTab = 'pdf',
   onClose,
   onAddMaterial,
 }) => {
@@ -157,17 +166,38 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
       setErrorText('Please enter a YouTube lecture URL or paste a lecture transcript/outline.');
       return;
     }
+    if (importRequest.current || analyzing) return;
+    const controller = new AbortController();
+    importRequest.current = controller;
+    const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
     setErrorText(null);
     setAnalyzing(true);
     setStatusMessage(
       'Validating YouTube video ID and verifying authorized captions or pasted transcript...'
     );
     try {
-      const ingestRes = await ingestYouTubeOnServer({
+      const ingestPromise = ingestYouTubeOnServer({
         url: youtubeUrl.trim(),
         transcriptText: transcriptOrOutline.trim(),
         title: titleInput.trim() || undefined,
       });
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        if (controller.signal.aborted) {
+          reject(new Error('YouTube extraction timed out after 35s. Please paste the lecture transcript or retry.'));
+          return;
+        }
+        controller.signal.addEventListener(
+          'abort',
+          () =>
+            reject(
+              new Error(
+                'YouTube extraction timed out or was cancelled. Paste a transcript/outline or click Retry.'
+              )
+            ),
+          { once: true }
+        );
+      });
+      const ingestRes = await Promise.race([ingestPromise, abortPromise]);
 
       if (!ingestRes.ok) {
         const metaTitle = (ingestRes.data as any)?.metadata?.title
@@ -197,7 +227,7 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
       );
 
       let extractedAiText = '';
-      if (verifiedTranscript.length >= 20) {
+      if (verifiedTranscript.length >= 20 && !controller.signal.aborted) {
         const aiRes = await apiFetchWithAuth<{ text?: string }>(
           '/api/ai/analyze',
           {
@@ -208,12 +238,14 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
             prompt: `Structure these verified lecture transcript segments for "${initialDetection.chapter}" into chapter notes, derivations, and equations without inventing external facts.`,
           },
           'POST',
-          { signal: AbortSignal.timeout(12_000) }
+          { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]) }
         );
         if (aiRes.ok && aiRes.data.text) {
           extractedAiText = aiRes.data.text;
         }
       }
+
+      controller.signal.throwIfAborted();
 
       const finalDetection = detectJeeSubjectAndChapter(
         `${youtubeUrl} ${verifiedTranscript} ${extractedAiText}`,
@@ -239,6 +271,10 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
     } catch (err: any) {
       setErrorText(err?.message || 'Failed to ingest YouTube lecture.');
     } finally {
+      window.clearTimeout(timeoutId);
+      if (importRequest.current === controller) {
+        importRequest.current = null;
+      }
       setAnalyzing(false);
       setStatusMessage('');
     }
@@ -249,11 +285,15 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
     event.currentTarget.value = '';
     if (!file || importRequest.current || analyzing) return;
 
+    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+    if (!isPdf && !isAllowedRasterImageFile(file)) {
+      setErrorText('Unsupported file format. Upload a PDF, PNG, JPG, or WEBP file.');
+      return;
+    }
     const controller = new AbortController();
     importRequest.current = controller;
     const { signal } = controller;
-    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
-    const mimeType = isPdf ? 'application/pdf' : file.type.startsWith('image/') ? file.type : 'image/jpeg';
+    const mimeType = isPdf ? 'application/pdf' : file.type || 'image/jpeg';
     const original = file.type === mimeType ? file : new File([file], file.name, { type: mimeType });
     setErrorText(null);
     setAnalyzing(true);
@@ -336,9 +376,23 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
             'POST',
             { signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) },
           );
-          if (result.ok) text = result.data.text?.trim() || '';
-        } catch {
-          // A failed transcription can still leave a usable original in the workspace.
+          if (!result.ok) {
+            throw new Error(
+              result.error?.message ||
+                'Photo OCR service is temporarily busy. Please try again without losing your quota.'
+            );
+          }
+          text = result.data.text?.trim() || '';
+          if (!text) {
+            throw new Error(
+              'No readable handwriting or formulas were detected in this photo. Please retake in bright lighting and retry.'
+            );
+          }
+        } catch (ocrErr: any) {
+          if (signal.aborted) throw ocrErr;
+          throw new Error(
+            ocrErr?.message || 'Unable to transcribe this handwritten photo. Please retry.'
+          );
         }
       }
 
@@ -475,7 +529,9 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
           <div className="flex items-center gap-2">
             <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-500/10 border border-blue-500/20 text-blue-700 dark:text-blue-300 font-semibold">
               <Sparkles className="w-3.5 h-3.5" />
-              {hasTypedContext
+              {activeTab === 'drive' && driveFiles.length === 0 && !titleInput.trim()
+                ? 'Connect Google Drive to import files'
+                : hasTypedContext
                 ? liveDetected.confidenceLabel
                 : 'AI Auto-Identifies Subject & JEE Chapter'}
             </span>
@@ -599,7 +655,7 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
               </span>
               <input
                 type="file"
-                accept=".pdf,image/*"
+                accept={PDF_AND_RASTER_ACCEPT}
                 onChange={handleFileChange}
                 disabled={analyzing}
                 className="hidden"
@@ -620,7 +676,7 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
               </span>
               <input
                 type="file"
-                accept="image/*"
+                accept={RASTER_IMAGE_ACCEPT}
                 onChange={handleFileChange}
                 disabled={analyzing}
                 className="hidden"
@@ -637,7 +693,7 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
             <input
               ref={cameraInput}
               type="file"
-              accept="image/*"
+              accept={RASTER_IMAGE_ACCEPT}
               capture="environment"
               onChange={handleFileChange}
               disabled={analyzing}
@@ -737,8 +793,17 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
         )}
 
         {errorText && (
-          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300">
-            {errorText}
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-300 flex flex-wrap items-center justify-between gap-2">
+            <span className="flex-1 min-w-[200px]">{errorText}</span>
+            {activeTab === 'youtube' && !analyzing && (
+              <button
+                type="button"
+                onClick={() => void handleAnalyzeYouTube()}
+                className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+              >
+                Retry
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -809,6 +874,15 @@ export const StudyToolsDrawer: React.FC<StudyToolsDrawerProps> = ({
   const [yMax, setYMax] = useState(10);
   const [zoomPct, setZoomPct] = useState(100);
   const [panMode, setPanMode] = useState(true);
+  const [isPanning, setIsPanning] = useState(false);
+  const panDragRef = useRef<{
+    startClientX: number;
+    startClientY: number;
+    startXMin: number;
+    startXMax: number;
+    startYMin: number;
+    startYMax: number;
+  } | null>(null);
 
   // Offline Scientific Calculator State
   const [calcExpr, setCalcExpr] = useState('2 * sin(pi / 6) + sqrt(16)');
@@ -884,17 +958,33 @@ export const StudyToolsDrawer: React.FC<StudyToolsDrawerProps> = ({
 
   const buildCurvePath = (expr: string, isDerivative = false) => {
     const pts: string[] = [];
-    const steps = 180;
+    const steps = 220;
+    let prevScreenY: number | null = null;
+    let segmentStarted = false;
+    const minPlotY = effYMin - Math.abs(effYMax - effYMin) * 0.4;
+    const maxPlotY = effYMax + Math.abs(effYMax - effYMin) * 0.4;
+
     for (let i = 0; i <= steps; i++) {
       const x = effXMin + (i / steps) * (effXMax - effXMin);
       const y = isDerivative
         ? evaluateDerivative(expr, x, sliderParams, parsedAngleMode)
         : evaluateMathFunction(expr, x, sliderParams, parsedAngleMode);
-      if (y !== null && y >= effYMin * 1.4 && y <= effYMax * 1.4) {
-        const sx = toScreenX(x).toFixed(1);
-        const sy = toScreenY(y).toFixed(1);
-        pts.push(`${pts.length === 0 ? 'M' : 'L'} ${sx} ${sy}`);
+
+      if (y === null || !Number.isFinite(y) || y < minPlotY || y > maxPlotY) {
+        segmentStarted = false;
+        prevScreenY = null;
+        continue;
       }
+
+      const sxNum = toScreenX(x);
+      const syNum = toScreenY(y);
+      if (prevScreenY !== null && Math.abs(syNum - prevScreenY) > plotH * 0.65) {
+        segmentStarted = false;
+      }
+
+      pts.push(`${segmentStarted ? 'L' : 'M'} ${sxNum.toFixed(1)} ${syNum.toFixed(1)}`);
+      segmentStarted = true;
+      prevScreenY = syNum;
     }
     return pts.join(' ');
   };
@@ -926,16 +1016,27 @@ export const StudyToolsDrawer: React.FC<StudyToolsDrawerProps> = ({
     });
   }
 
-  const evaluateScientificExpr = (raw: string) => {
-    const res = evaluateMathDetailed(raw, 1, {}, parsedAngleMode);
+  const formatCalcNumber = (val: number): string => {
+    if (val !== 0 && (Math.abs(val) >= 1e9 || Math.abs(val) < 1e-6)) {
+      return val.toExponential(6);
+    }
+    return String(Number(val.toFixed(6)));
+  };
+
+  const evaluateScientificExpr = (raw: string, overrideAngle?: 'RAD' | 'DEG') => {
+    const effectiveMode: AngleMode =
+      (overrideAngle || angleMode) === 'DEG' ? 'deg' : 'rad';
+    const res = evaluateMathDetailed(raw, 1, {}, effectiveMode);
     setCalcResult(
-      res.value !== null ? String(Number(res.value.toFixed(6))) : res.error || 'Syntax Error'
+      res.value !== null ? formatCalcNumber(res.value) : res.error || 'Syntax Error'
     );
   };
 
   const statsNumbers = statsRaw
     .split(',')
-    .map((s) => Number(s.trim()))
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .map((s) => Number(s))
     .filter((n) => Number.isFinite(n));
   const statsSummary = calculateStatistics(statsNumbers);
   const vecOps = computeVectorOps(vecA, vecB);
@@ -1341,6 +1442,10 @@ export const StudyToolsDrawer: React.FC<StudyToolsDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => {
+                    setXMin(-10);
+                    setXMax(10);
+                    setYMin(-10);
+                    setYMax(10);
                     setZoomPct(100);
                     setSelectedPoint(null);
                   }}
@@ -1365,7 +1470,45 @@ export const StudyToolsDrawer: React.FC<StudyToolsDrawerProps> = ({
 
                 <svg
                   viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-                  className="w-full h-[330px] select-none"
+                  onPointerDown={(e) => {
+                    if (!panMode) return;
+                    (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+                    setIsPanning(true);
+                    panDragRef.current = {
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      startXMin: xMin,
+                      startXMax: xMax,
+                      startYMin: yMin,
+                      startYMax: yMax,
+                    };
+                  }}
+                  onPointerMove={(e) => {
+                    if (!panDragRef.current) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) return;
+                    const dx = e.clientX - panDragRef.current.startClientX;
+                    const dy = e.clientY - panDragRef.current.startClientY;
+                    const xSpan = panDragRef.current.startXMax - panDragRef.current.startXMin;
+                    const ySpan = panDragRef.current.startYMax - panDragRef.current.startYMin;
+                    const shiftX = (dx / rect.width) * xSpan;
+                    const shiftY = (dy / rect.height) * ySpan;
+                    setXMin(Number((panDragRef.current.startXMin - shiftX).toFixed(2)));
+                    setXMax(Number((panDragRef.current.startXMax - shiftX).toFixed(2)));
+                    setYMin(Number((panDragRef.current.startYMin + shiftY).toFixed(2)));
+                    setYMax(Number((panDragRef.current.startYMax + shiftY).toFixed(2)));
+                  }}
+                  onPointerUp={() => {
+                    panDragRef.current = null;
+                    setIsPanning(false);
+                  }}
+                  onPointerCancel={() => {
+                    panDragRef.current = null;
+                    setIsPanning(false);
+                  }}
+                  className={`w-full h-[330px] select-none touch-none ${
+                    panMode ? (isPanning ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
+                  }`}
                 >
                   {/* Grid lines */}
                   {[-10, -8, -6, -4, -2, 0, 2, 4, 6, 8, 10].map((tick) => {
@@ -1598,7 +1741,10 @@ export const StudyToolsDrawer: React.FC<StudyToolsDrawerProps> = ({
                     <button
                       key={mode}
                       type="button"
-                      onClick={() => setAngleMode(mode)}
+                      onClick={() => {
+                        setAngleMode(mode);
+                        evaluateScientificExpr(calcExpr, mode);
+                      }}
                       className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
                         angleMode === mode
                           ? 'btn-brand'
@@ -1980,6 +2126,7 @@ interface FocusTimerModalProps {
   isOpen: boolean;
   secondsLeft: number;
   running: boolean;
+  taskTitle?: string | null;
   onToggleRun: () => void;
   onReset: () => void;
   onClose: () => void;
@@ -1989,6 +2136,7 @@ export const FocusTimerModal: React.FC<FocusTimerModalProps> = ({
   isOpen,
   secondsLeft,
   running,
+  taskTitle,
   onToggleRun,
   onReset,
   onClose,
@@ -2000,11 +2148,37 @@ export const FocusTimerModal: React.FC<FocusTimerModalProps> = ({
   const [generatingMusic, setGeneratingMusic] = useState(false);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [musicError, setMusicError] = useState<string | null>(null);
+  const [activeSoundscape, setActiveSoundscape] = useState<AmbientSoundscapeId | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      ambientSoundEngine.stop();
+      setActiveSoundscape(null);
+    }
+    return () => {
+      ambientSoundEngine.stop();
+    };
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   const mins = String(Math.floor(secondsLeft / 60)).padStart(2, '0');
   const secs = String(secondsLeft % 60).padStart(2, '0');
+
+  const handleToggleSoundscape = (preset: AmbientSoundscapeId) => {
+    if (activeSoundscape === preset) {
+      ambientSoundEngine.stop();
+      setActiveSoundscape(null);
+      return;
+    }
+    const ok = ambientSoundEngine.start(preset);
+    if (ok) {
+      setActiveSoundscape(preset);
+      setMusicError(null);
+    } else {
+      setMusicError('Browser audio playback is blocked. Click again after interacting with the page.');
+    }
+  };
 
   const handleGenerateMusic = async () => {
     setGeneratingMusic(true);
@@ -2015,15 +2189,13 @@ export const FocusTimerModal: React.FC<FocusTimerModalProps> = ({
         durationType,
       });
       if (!res.ok || !res.data.audioUrl) {
-        throw new Error(
-          !res.ok
-            ? `[${res.error.errorCode}] ${res.error.message}`
-            : 'Could not generate focus track'
-        );
+        throw new Error('UNAVAILABLE');
       }
       setAudioUrl(res.data.audioUrl);
-    } catch (err: any) {
-      setMusicError(err?.message || 'Failed to generate focus music');
+    } catch {
+      setMusicError(
+        'Lyria cloud music generator is temporarily busy. Use the instant Focus Soundscapes below or retry in a moment.'
+      );
     } finally {
       setGeneratingMusic(false);
     }
@@ -2046,7 +2218,11 @@ export const FocusTimerModal: React.FC<FocusTimerModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              ambientSoundEngine.stop();
+              setActiveSoundscape(null);
+              onClose();
+            }}
             aria-label="Close Focus Timer"
             className="p-1.5 rounded-lg text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] cursor-pointer"
           >
@@ -2055,6 +2231,11 @@ export const FocusTimerModal: React.FC<FocusTimerModalProps> = ({
         </div>
 
         <div className="py-6 rounded-2xl bg-[#F8FAFF] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] text-center space-y-3">
+          {taskTitle && (
+            <div className="mx-auto max-w-[90%] truncate px-3 py-1 rounded-full bg-blue-500/10 border border-blue-500/20 text-[11px] font-semibold text-[#2563EB] dark:text-[#60A5FA]">
+              Active Task: {taskTitle}
+            </div>
+          )}
           <div className="font-bold text-5xl text-[#0F172A] dark:text-[#F8FAFC] tabular-nums">
             {mins}:{secs}
           </div>
@@ -2078,12 +2259,57 @@ export const FocusTimerModal: React.FC<FocusTimerModalProps> = ({
           </div>
         </div>
 
-        {/* Lyria 3 Focus Music Generator */}
+        {/* Instant Offline Web Audio Focus Soundscapes */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+            <span>Instant Focus Soundscapes (Offline Audio)</span>
+            {activeSoundscape && (
+              <button
+                type="button"
+                onClick={() => {
+                  ambientSoundEngine.stop();
+                  setActiveSoundscape(null);
+                }}
+                className="text-[11px] text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+              >
+                Stop Audio
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]">
+            {(
+              [
+                { id: 'brown_noise', label: 'Brown Noise' },
+                { id: 'soft_rain', label: 'Soft Rain' },
+                { id: 'alpha_focus', label: 'Alpha 10 Hz' },
+                { id: 'warm_drone', label: 'Warm Pad' },
+              ] as const
+            ).map((preset) => {
+              const isActive = activeSoundscape === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => handleToggleSoundscape(preset.id)}
+                  className={`px-2.5 py-1.5 rounded-lg border font-semibold cursor-pointer transition-colors ${
+                    isActive
+                      ? 'btn-brand border-transparent'
+                      : 'border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
+                  }`}
+                >
+                  {isActive ? `■ ${preset.label}` : preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Lyria 3.5 Focus Music Generator */}
         <div className="pt-3 border-t border-[#E2E8F0] dark:border-white/[0.07] space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
               <Music className="w-4 h-4 text-[#7C3AED]" />
-              <span>Focus Music Generator (Lyria 3)</span>
+              <span>Focus Music Generator (Lyria 3.5)</span>
             </div>
             <div className="flex gap-1 bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] p-0.5 rounded-lg text-[11px]">
               <button
@@ -2113,6 +2339,7 @@ export const FocusTimerModal: React.FC<FocusTimerModalProps> = ({
 
           <input
             type="text"
+            aria-label="Study soundtrack prompt"
             value={musicPrompt}
             onChange={(e) => setMusicPrompt(e.target.value)}
             className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#1E293B] text-xs text-[#0F172A] dark:text-[#F8FAFC]"
@@ -2126,12 +2353,24 @@ export const FocusTimerModal: React.FC<FocusTimerModalProps> = ({
             className="w-full py-2.5 rounded-lg btn-brand text-xs font-semibold cursor-pointer transition-colors"
           >
             {generatingMusic
-              ? 'Composing with Lyria 3...'
-              : `Generate ${durationType === 'full' ? 'Full Track (Lyria Pro)' : '30s Focus Clip (Lyria Clip)'}`}
+              ? 'Composing with Lyria 3.5...'
+              : `Generate ${durationType === 'full' ? 'Full Track (Lyria 3.5)' : '30s Focus Clip (Lyria 3.5)'}`}
           </button>
 
           {audioUrl && <audio controls src={audioUrl} className="w-full h-9 mt-2" />}
-          {musicError && <p className="text-[11px] text-rose-500">{musicError}</p>}
+          {musicError && (
+            <div className="flex items-center justify-between gap-2 text-[11px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1.5">
+              <span>{musicError}</span>
+              <button
+                type="button"
+                disabled={generatingMusic}
+                onClick={handleGenerateMusic}
+                className="shrink-0 px-2 py-0.5 rounded border border-amber-500/40 bg-white/80 dark:bg-[#111827] font-semibold hover:bg-amber-500/15 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -2174,7 +2413,8 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
   materialContext = '',
   onClose,
 }) => {
-  const storageKey = `learnmate_voice_history_${chapterTitle.replace(/\s+/g, '_').toLowerCase()}`;
+  const activeUid = getCurrentActiveUid() || 'anon';
+  const storageKey = `learnmate_voice_history_${activeUid}_${chapterTitle.replace(/\s+/g, '_').toLowerCase()}`;
   const [activeView, setActiveView] = useState<'live' | 'history'>('live');
   const [teacherPersona, setTeacherPersona] = useState<VoiceTeacherPersonaId>('hinglish_faculty');
   const [connected, setConnected] = useState(false);
@@ -2191,6 +2431,86 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
   const userStreamTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<any>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const pcmAudioCtxRef = useRef<AudioContext | null>(null);
+  const pcmNextPlayTimeRef = useRef<number>(0);
+  const pcmSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const voiceMutedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    voiceMutedRef.current = voiceMuted;
+    if (voiceMuted) {
+      stopLivePcmAudio();
+    }
+  }, [voiceMuted]);
+
+  useEffect(() => {
+    return () => {
+      stopLivePcmAudio();
+      if (pcmAudioCtxRef.current) {
+        pcmAudioCtxRef.current.close().catch(() => {});
+        pcmAudioCtxRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopLivePcmAudio = () => {
+    pcmSourcesRef.current.forEach((src) => {
+      try {
+        src.stop();
+        src.disconnect();
+      } catch {
+        // ignore stopped nodes
+      }
+    });
+    pcmSourcesRef.current.clear();
+    pcmNextPlayTimeRef.current = 0;
+  };
+
+  const enqueueLivePcmAudio = (base64Pcm: string) => {
+    if (voiceMutedRef.current || !base64Pcm) return;
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!pcmAudioCtxRef.current || pcmAudioCtxRef.current.state === 'closed') {
+        pcmAudioCtxRef.current = new AudioCtx({ sampleRate: 24000 });
+      }
+      const ctx = pcmAudioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+      }
+      const binary = atob(base64Pcm);
+      const byteLength = binary.length - (binary.length % 2);
+      if (byteLength <= 0) return;
+      const bytes = new Uint8Array(byteLength);
+      for (let i = 0; i < byteLength; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const int16 = new Int16Array(bytes.buffer);
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i += 1) {
+        float32[i] = int16[i] / 32768;
+      }
+      const audioBuffer = ctx.createBuffer(1, float32.length, 24000);
+      audioBuffer.copyToChannel(float32, 0);
+      const source = ctx.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(ctx.destination);
+      const startAt = Math.max(ctx.currentTime, pcmNextPlayTimeRef.current);
+      pcmNextPlayTimeRef.current = startAt + audioBuffer.duration;
+      pcmSourcesRef.current.add(source);
+      setAiSpeaking(true);
+      source.onended = () => {
+        pcmSourcesRef.current.delete(source);
+        if (pcmSourcesRef.current.size === 0) {
+          pcmNextPlayTimeRef.current = 0;
+          setAiSpeaking(false);
+        }
+      };
+      source.start(startAt);
+    } catch {
+      // Fall back silently to text transcript / browser speech synthesis
+    }
+  };
 
   const PERSONA_OPTIONS: {
     id: VoiceTeacherPersonaId;
@@ -2275,11 +2595,17 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
 
       const ws = new WebSocket(
         wsUrl(`/api/live?persona=${encodeURIComponent(teacherPersona)}`),
-        [`learnmate-auth.${token}`]
+        ['learnmate-live-v1']
       );
       activeWs = ws;
       wsRef.current = ws;
       registerActiveVoiceSocket(ws);
+
+      ws.onopen = () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'auth', token }));
+        }
+      };
 
       ws.onmessage = (event) => {
         try {
@@ -2297,6 +2623,20 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
           }
           if (msg.outputTranscript) {
             appendWordChunkToTurn('Tutor', msg.outputTranscript);
+          }
+          if (typeof msg.audio === 'string' && msg.audio.length > 0) {
+            enqueueLivePcmAudio(msg.audio);
+          }
+          if (msg.turnComplete) {
+            setTurns((prev) =>
+              prev.map((t, i) =>
+                i === prev.length - 1 && t.speaker === 'Tutor' ? { ...t, streaming: false } : t
+              )
+            );
+          }
+          if (msg.goAway) {
+            setStatusError('Refreshing live voice session...');
+            setRetryNonce((n) => n + 1);
           }
           if (msg.interrupted) {
             handleInterruptSpeech();
@@ -2358,6 +2698,7 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
+    stopLivePcmAudio();
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -2590,12 +2931,8 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
     }
 
     setMicActive(false);
-    streamUserAndTutorConversation(
-      teacherPersona === 'pure_hindi'
-        ? `सर, कृपया ${chapterTitle} का मुख्य सूत्र और संख्यात्मक प्रश्न हल करने की चरण-दर-चरण विधि समझाइए।`
-        : teacherPersona === 'hinglish_faculty'
-        ? `Sir, ${chapterTitle} ka core derivation aur JEE Advanced numerical solve karne ka step-by-step method samjhaiye.`
-        : `Professor, please explain the core derivation and step-by-step numerical method for ${chapterTitle}.`
+    setStatusError(
+      'Live microphone speech-to-text is unavailable in this browser. Type your JEE doubt below to continue.'
     );
   };
 
@@ -2683,6 +3020,7 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
             onClick={() => {
               setVoiceMuted((m) => !m);
               if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+              stopLivePcmAudio();
             }}
             aria-label="Toggle voice audio"
             className="p-1.5 rounded-md text-[#475569] dark:text-[#94A3B8] hover:bg-white dark:hover:bg-[#1E293B] cursor-pointer transition-colors"
@@ -2692,7 +3030,10 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => {
+              stopAllTimersAndSpeech();
+              onClose();
+            }}
             aria-label="Close Voice Tutor"
             className="p-1.5 rounded-md text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] cursor-pointer"
           >
@@ -2701,184 +3042,260 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
         </div>
       </div>
 
-      {/* Compact 4-Persona Pills */}
-      <div className="px-3 py-1.5 shrink-0 grid grid-cols-2 gap-1.5 bg-[#F8FAFF] dark:bg-[#070B14] border-b border-[#E2E8F0] dark:border-white/[0.08] text-[10px]">
-        {PERSONA_OPTIONS.map((p) => (
-          <button
-            key={p.id}
-            type="button"
-            onClick={() => setTeacherPersona(p.id)}
-            style={
-              p.id === 'pure_hindi'
-                ? {
-                    fontFamily:
-                      "'Noto Sans Devanagari', 'Nirmala UI', 'Kohinoor Devanagari', 'Mangal', 'Inter', sans-serif",
-                  }
-                : undefined
-            }
-            className={`px-2 py-1.5 min-h-[30px] rounded-md font-semibold border leading-snug text-center transition-colors cursor-pointer ${
-              teacherPersona === p.id
-                ? 'btn-brand border-transparent'
-                : 'bg-white dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-white/[0.08] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
-            }`}
-          >
-            {p.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Compact Voice Action Row */}
-      <div className="px-3 py-2 shrink-0 flex items-center gap-1.5 border-b border-[#E2E8F0] dark:border-white/[0.08]">
-        <button
-          type="button"
-          onClick={toggleMicrophone}
-          className={`px-2.5 py-1.5 rounded-lg font-semibold text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 ${
-            micActive
-              ? 'bg-rose-600 hover:bg-rose-500 text-white'
-              : 'btn-brand'
-          }`}
-        >
-          {micActive ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
-          <span>{micActive ? 'Stop' : 'Speak'}</span>
-        </button>
-
-        {aiSpeaking && (
-          <button
-            type="button"
-            onClick={handleInterruptSpeech}
-            className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0F172A] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
-          >
-            <Square className="w-3 h-3 fill-current" />
-            <span>Interrupt</span>
-          </button>
-        )}
-
-        <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar">
-          {[
-            { label: 'Step-by-step', prompt: `Walk me through ${chapterTitle} step by step` },
-            { label: 'Numerical', prompt: 'Solve a numerical example with me' },
-            { label: 'Exam trap', prompt: 'What exam trap should I avoid here?' },
-          ].map((item) => (
-            <button
-              key={item.label}
-              type="button"
-              onClick={() => streamUserAndTutorConversation(item.prompt)}
-              className="px-2 py-1 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] text-[10px] font-medium whitespace-nowrap cursor-pointer shrink-0"
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Transcript Stream */}
-      <div className="flex-1 min-h-0 overflow-y-auto bg-[#F8FAFF] dark:bg-[#070B14] p-3 space-y-2.5 text-xs">
-        {liveUserDraft && (
-          <div className="p-2.5 rounded-xl bg-[#2563EB] text-white ml-6">
-            <div className="text-[10px] font-semibold uppercase tracking-wider opacity-80 mb-0.5">
-              You (Speaking...)
+      {activeView === 'history' ? (
+        <div className="flex-1 min-h-0 flex flex-col bg-[#F8FAFF] dark:bg-[#070B14]">
+          <div className="px-3.5 py-2.5 border-b border-[#E2E8F0] dark:border-white/[0.08] flex items-center justify-between gap-2 bg-white dark:bg-[#111827] text-xs">
+            <span className="font-semibold text-[#0F172A] dark:text-[#F8FAFC] truncate">
+              Saved Archive · {chapterTitle} ({turns.length} turns)
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveView('live')}
+                className="px-2.5 py-1 rounded-md btn-brand text-[11px] font-semibold cursor-pointer"
+              >
+                Back to Live
+              </button>
+              {turns.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleInterruptSpeech();
+                    setTurns([]);
+                    localStorage.removeItem(storageKey);
+                  }}
+                  className="px-2 py-1 rounded-md border border-rose-500/25 text-rose-600 dark:text-rose-400 text-[11px] font-semibold cursor-pointer"
+                >
+                  Clear History
+                </button>
+              )}
             </div>
-            <p className="text-xs leading-relaxed">{liveUserDraft} ▍</p>
           </div>
-        )}
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5 text-xs">
+            {turns.length === 0 ? (
+              <div className="text-center py-8 space-y-2 text-[#475569] dark:text-[#94A3B8]">
+                <History className="w-5 h-5 mx-auto opacity-75" />
+                <p className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                  No saved transcripts for {chapterTitle} yet
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveView('live')}
+                  className="text-[11px] font-semibold text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
+                >
+                  Start a voice or text session →
+                </button>
+              </div>
+            ) : (
+              turns.map((turn) => (
+                <div
+                  key={turn.id}
+                  className="p-2.5 rounded-xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] space-y-1"
+                >
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span
+                      className={`font-semibold uppercase tracking-wider ${
+                        turn.speaker === 'You'
+                          ? 'text-[#2563EB] dark:text-blue-400'
+                          : 'text-[#00A86B] dark:text-emerald-400'
+                      }`}
+                    >
+                      {turn.speaker === 'You' ? 'You' : turn.personaLabel || activePersonaObj.label}
+                    </span>
+                    <span className="tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                      {turn.timestamp}
+                    </span>
+                  </div>
+                  <div className="text-xs text-[#0F172A] dark:text-[#F8FAFC] leading-relaxed">
+                    <MathRichText content={turn.text} />
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Compact 4-Persona Pills */}
+          <div className="px-3 py-1.5 shrink-0 grid grid-cols-2 gap-1.5 bg-[#F8FAFF] dark:bg-[#070B14] border-b border-[#E2E8F0] dark:border-white/[0.08] text-[10px]">
+            {PERSONA_OPTIONS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setTeacherPersona(p.id)}
+                style={
+                  p.id === 'pure_hindi'
+                    ? {
+                        fontFamily:
+                          "'Noto Sans Devanagari', 'Nirmala UI', 'Kohinoor Devanagari', 'Mangal', 'Inter', sans-serif",
+                      }
+                    : undefined
+                }
+                className={`px-2 py-1.5 min-h-[30px] rounded-md font-semibold border leading-snug text-center transition-colors cursor-pointer ${
+                  teacherPersona === p.id
+                    ? 'btn-brand border-transparent'
+                    : 'bg-white dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8] border-[#E2E8F0] dark:border-white/[0.08] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
 
-        {turns.length === 0 && !liveUserDraft ? (
-          <div className="text-center py-6 space-y-1.5 text-[#475569] dark:text-[#94A3B8]">
-            <Sparkles className="w-5 h-5 mx-auto text-[#7C3AED]" />
-            <p className="font-semibold text-xs text-[#0F172A] dark:text-[#F8FAFC]">
-              Ask by voice or text
-            </p>
-            <p className="text-[11px] max-w-[260px] mx-auto">
-              Step-by-step JEE explanations in Hindi, Hinglish, or English.
-            </p>
-          </div>
-        ) : (
-          turns.map((turn) => (
-            <div
-              key={turn.id}
-              className={`p-2.5 rounded-xl leading-relaxed ${
-                turn.speaker === 'You'
-                  ? 'bg-blue-500/10 border border-blue-500/20 text-[#0F172A] dark:text-[#F8FAFC] ml-6'
-                  : 'bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] text-[#0F172A] dark:text-[#F8FAFC] mr-4'
+          {/* Compact Voice Action Row */}
+          <div className="px-3 py-2 shrink-0 flex items-center gap-1.5 border-b border-[#E2E8F0] dark:border-white/[0.08]">
+            <button
+              type="button"
+              onClick={toggleMicrophone}
+              className={`px-2.5 py-1.5 rounded-lg font-semibold text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 ${
+                micActive
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                  : 'btn-brand'
               }`}
             >
-              <div className="flex items-center justify-between mb-1">
-                <span
-                  className={`text-[10px] font-semibold uppercase tracking-wider ${
+              {micActive ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+              <span>{micActive ? 'Stop' : 'Speak'}</span>
+            </button>
+
+            {aiSpeaking && (
+              <button
+                type="button"
+                onClick={handleInterruptSpeech}
+                className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0F172A] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                <span>Interrupt</span>
+              </button>
+            )}
+
+            <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar">
+              {[
+                { label: 'Step-by-step', prompt: `Walk me through ${chapterTitle} step by step` },
+                { label: 'Numerical', prompt: 'Solve a numerical example with me' },
+                { label: 'Exam trap', prompt: 'What exam trap should I avoid here?' },
+              ].map((item) => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => streamUserAndTutorConversation(item.prompt)}
+                  className="px-2 py-1 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-[#F8FAFC] text-[10px] font-medium whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Transcript Stream */}
+          <div className="flex-1 min-h-0 overflow-y-auto bg-[#F8FAFF] dark:bg-[#070B14] p-3 space-y-2.5 text-xs">
+            {liveUserDraft && (
+              <div className="p-2.5 rounded-xl bg-[#2563EB] text-white ml-6">
+                <div className="text-[10px] font-semibold uppercase tracking-wider opacity-80 mb-0.5">
+                  You (Speaking...)
+                </div>
+                <p className="text-xs leading-relaxed">{liveUserDraft} ▍</p>
+              </div>
+            )}
+
+            {turns.length === 0 && !liveUserDraft ? (
+              <div className="text-center py-6 space-y-1.5 text-[#475569] dark:text-[#94A3B8]">
+                <Sparkles className="w-5 h-5 mx-auto text-[#7C3AED]" />
+                <p className="font-semibold text-xs text-[#0F172A] dark:text-[#F8FAFC]">
+                  Ask by voice or text
+                </p>
+                <p className="text-[11px] max-w-[260px] mx-auto">
+                  Step-by-step JEE explanations in Hindi, Hinglish, or English.
+                </p>
+              </div>
+            ) : (
+              turns.map((turn) => (
+                <div
+                  key={turn.id}
+                  className={`p-2.5 rounded-xl leading-relaxed ${
                     turn.speaker === 'You'
-                      ? 'text-[#2563EB] dark:text-blue-400'
-                      : 'text-[#00A86B] dark:text-emerald-400'
+                      ? 'bg-blue-500/10 border border-blue-500/20 text-[#0F172A] dark:text-[#F8FAFC] ml-6'
+                      : 'bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] text-[#0F172A] dark:text-[#F8FAFC] mr-4'
                   }`}
                 >
-                  {turn.speaker === 'You' ? 'You' : turn.personaLabel || activePersonaObj.label}
-                  {turn.streaming ? ' · Explaining...' : ''}
-                </span>
-                <span className="text-[10px] tabular-nums text-[#475569] dark:text-[#94A3B8]">
-                  {turn.timestamp}
-                </span>
-              </div>
-              <div className="text-xs leading-relaxed">
-                <MathRichText content={turn.text} />
-                {turn.streaming && (
-                  <span className="inline-block w-1.5 h-3 bg-[#2563EB] ml-1 animate-pulse" />
-                )}
-              </div>
+                  <div className="flex items-center justify-between mb-1">
+                    <span
+                      className={`text-[10px] font-semibold uppercase tracking-wider ${
+                        turn.speaker === 'You'
+                          ? 'text-[#2563EB] dark:text-blue-400'
+                          : 'text-[#00A86B] dark:text-emerald-400'
+                      }`}
+                    >
+                      {turn.speaker === 'You' ? 'You' : turn.personaLabel || activePersonaObj.label}
+                      {turn.streaming ? ' · Explaining...' : ''}
+                    </span>
+                    <span className="text-[10px] tabular-nums text-[#475569] dark:text-[#94A3B8]">
+                      {turn.timestamp}
+                    </span>
+                  </div>
+                  <div className="text-xs leading-relaxed">
+                    <MathRichText content={turn.text} />
+                    {turn.streaming && (
+                      <span className="inline-block w-1.5 h-3 bg-[#2563EB] ml-1 animate-pulse" />
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+            <div ref={transcriptEndRef} />
+          </div>
+
+          {/* Subtle Notice Row */}
+          {statusError && (
+            <div className="px-3 py-1.5 shrink-0 flex items-center justify-between gap-2 bg-[#F1F5F9] dark:bg-[#1E293B] border-t border-[#E2E8F0] dark:border-white/[0.08] text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              <span className="truncate">{statusError}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setStatusError(null);
+                  setRetryNonce((n) => n + 1);
+                }}
+                className="px-2 py-0.5 rounded bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.1] text-[#0F172A] dark:text-[#F8FAFC] font-semibold cursor-pointer shrink-0"
+              >
+                Retry
+              </button>
             </div>
-          ))
-        )}
-        <div ref={transcriptEndRef} />
-      </div>
+          )}
 
-      {/* Subtle Notice Row */}
-      {statusError && (
-        <div className="px-3 py-1.5 shrink-0 flex items-center justify-between gap-2 bg-[#F1F5F9] dark:bg-[#1E293B] border-t border-[#E2E8F0] dark:border-white/[0.08] text-[11px] text-[#475569] dark:text-[#94A3B8]">
-          <span className="truncate">{statusError}</span>
-          <button
-            type="button"
-            onClick={() => {
-              setStatusError(null);
-              setRetryNonce((n) => n + 1);
-            }}
-            className="px-2 py-0.5 rounded bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.1] text-[#0F172A] dark:text-[#F8FAFC] font-semibold cursor-pointer shrink-0"
-          >
-            Retry
-          </button>
-        </div>
+          {/* Compact Bottom Input */}
+          <div className="px-3 py-2 shrink-0 flex items-center gap-1.5 border-t border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#111827]">
+            <form onSubmit={handleFormSubmit} className="flex-1 flex gap-1.5 min-w-0">
+              <input
+                type="text"
+                value={voicePromptInput}
+                onChange={(e) => setVoicePromptInput(e.target.value)}
+                placeholder="Ask a doubt..."
+                className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-[#F8FAFF] dark:bg-[#1E293B] text-xs text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:border-[#2563EB]"
+              />
+              <button
+                type="submit"
+                className="px-3 py-1.5 rounded-lg btn-brand text-xs font-semibold cursor-pointer shrink-0"
+              >
+                Send
+              </button>
+            </form>
+
+            {turns.length > 0 && (
+              <button
+                type="button"
+                aria-label="Clear voice history"
+                onClick={() => {
+                  handleInterruptSpeech();
+                  setTurns([]);
+                  localStorage.removeItem(storageKey);
+                }}
+                className="p-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] text-[#475569] dark:text-[#94A3B8] hover:text-rose-500 cursor-pointer shrink-0"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </>
       )}
-
-      {/* Compact Bottom Input */}
-      <div className="px-3 py-2 shrink-0 flex items-center gap-1.5 border-t border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#111827]">
-        <form onSubmit={handleFormSubmit} className="flex-1 flex gap-1.5 min-w-0">
-          <input
-            type="text"
-            value={voicePromptInput}
-            onChange={(e) => setVoicePromptInput(e.target.value)}
-            placeholder="Ask a doubt..."
-            className="flex-1 min-w-0 px-3 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-[#F8FAFF] dark:bg-[#1E293B] text-xs text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:border-[#2563EB]"
-          />
-          <button
-            type="submit"
-            className="px-3 py-1.5 rounded-lg btn-brand text-xs font-semibold cursor-pointer shrink-0"
-          >
-            Send
-          </button>
-        </form>
-
-        {turns.length > 0 && (
-          <button
-            type="button"
-            aria-label="Clear voice history"
-            onClick={() => {
-              handleInterruptSpeech();
-              setTurns([]);
-              localStorage.removeItem(storageKey);
-            }}
-            className="p-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] text-[#475569] dark:text-[#94A3B8] hover:text-rose-500 cursor-pointer shrink-0"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-        )}
-      </div>
     </div>
   );
 };
@@ -3383,14 +3800,52 @@ export const LegalComplianceModal: React.FC<LegalComplianceModalProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletingData, setDeletingData] = useState(false);
 
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+
   useEffect(() => {
     setActiveTab(initialTab);
     setReportSubmitted(false);
     setReportError(null);
     setConfirmDelete(false);
+    setExportStatus(null);
   }, [initialTab, isOpen]);
 
   if (!isOpen) return null;
+
+  const handleExportMyDataJson = () => {
+    try {
+      const payload: Record<string, unknown> = {
+        exportedAt: new Date().toISOString(),
+        uid: getCurrentActiveUid() || 'local_student',
+        localWorkspaceKeys: {} as Record<string, unknown>,
+      };
+      const out = payload.localWorkspaceKeys as Record<string, unknown>;
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith('learnmate_')) continue;
+        if (/token|secret|auth/i.test(key)) continue;
+        const raw = localStorage.getItem(key);
+        if (!raw) continue;
+        try {
+          out[key] = JSON.parse(raw);
+        } catch {
+          out[key] = raw;
+        }
+      }
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `learnmate-jee-data-export-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setExportStatus('Downloaded your JSON study data archive.');
+    } catch {
+      setExportStatus('Unable to export local study data in this browser.');
+    }
+  };
 
   const handleReportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3399,26 +3854,31 @@ export const LegalComplianceModal: React.FC<LegalComplianceModalProps> = ({
       return;
     }
     setReportError(null);
+    setReportSubmitted(false);
     setReportSubmitting(true);
     try {
-      const mappedType =
-        reportCategory === 'Question Key Discrepancy'
-          ? 'wrong_answer_key'
-          : reportCategory === 'Wrong AI Answer / Hallucination'
-          ? 'typo_or_latex'
-          : 'other';
-      const res = await reportQuestionIssueOnServer({
-        questionId: reportReference.trim() || 'general-support',
-        issueType: mappedType,
-        details: `[${reportCategory}] ${reportDescription.trim()}`,
+      const token = await getFirebaseIdToken().catch(() => null);
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const resp = await fetch(apiUrl('/api/public/contact'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          category: reportCategory,
+          reference: reportReference.trim() || 'general-support',
+          details: reportDescription.trim(),
+        }),
       });
-      if (!res.ok) {
-        setReportError(res.error.message || 'Unable to submit report to server.');
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        setReportError(json.message || 'Unable to submit report right now.');
         return;
       }
       setReportSubmitted(true);
       setReportDescription('');
       setReportReference('');
+    } catch {
+      setReportError('Network error submitting report. Please check your connection and retry.');
     } finally {
       setReportSubmitting(false);
     }
@@ -3457,7 +3917,7 @@ export const LegalComplianceModal: React.FC<LegalComplianceModalProps> = ({
         </div>
 
         {/* 5 Tabs */}
-        <div className="flex items-center gap-1.5 border-b border-[#E2E8F0] dark:border-white/[0.07] pb-1 overflow-x-auto text-xs">
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E2E8F0] dark:border-white/[0.07] pb-1 text-xs">
           {(
             [
               { id: 'privacy', label: 'Privacy Policy' },
@@ -3512,6 +3972,28 @@ export const LegalComplianceModal: React.FC<LegalComplianceModalProps> = ({
                 <strong className="text-[#0F172A] dark:text-[#F8FAFC]">4. Minor &amp; Guardian Consent (DPDP Act 2023):</strong> Students under 18
                 require parent/guardian consent; zero behavioral ad-tracking or third-party data brokerage is performed.
               </p>
+
+              <div className="mt-3 p-3.5 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Export Personal Study Data (DPDP / GDPR)
+                  </div>
+                  <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    Download your local notes index, formula book, flashcards, and progress settings as JSON.
+                  </p>
+                  {exportStatus && (
+                    <p className="text-[11px] font-semibold text-[#00A86B] mt-1">{exportStatus}</p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleExportMyDataJson}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#111827] text-[#0F172A] dark:text-[#F8FAFC] font-semibold hover:bg-[#F1F5F9] dark:hover:bg-[#283548] cursor-pointer transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5 text-[#2563EB]" />
+                  <span>Export My Data (JSON)</span>
+                </button>
+              </div>
 
               {onDeleteAccountData && (
                 <div className="mt-4 p-3.5 rounded-xl border border-rose-500/25 bg-rose-500/[0.06] flex flex-wrap items-center justify-between gap-3">
@@ -3585,8 +4067,8 @@ export const LegalComplianceModal: React.FC<LegalComplianceModalProps> = ({
               </p>
               <p>
                 <strong className="text-zinc-900 dark:text-zinc-100">3. CBT Mock Simulation Accuracy:</strong> Our JEE Main &amp; Advanced CBT
-                interfaces simulate official NTA examination rules (+4 / −1 Section A, +4 / 0
-                Section B numericals, and JEE Advanced partial marking) for practice purposes only.
+                interfaces simulate official NTA examination rules (+4 / −1 Section A, +4 / −1
+                Section B compulsory numericals, and JEE Advanced partial marking) for practice purposes only.
               </p>
             </div>
           )}
@@ -3742,14 +4224,23 @@ export const InstantPracticeModal: React.FC<InstantPracticeModalProps> = ({
   onLaunchFullCBT,
   onRecordMistake,
 }) => {
+  const [fetchedPool, setFetchedPool] = useState<CBTQuestion[]>([]);
+  const [loadingPool, setLoadingPool] = useState(false);
   const [qIndex, setQIndex] = useState(0);
   const [selectedOpt, setSelectedOpt] = useState<number | null>(null);
+  const [selectedOpts, setSelectedOpts] = useState<number[]>([]);
+  const [numericalInput, setNumericalInput] = useState('');
   const [checked, setChecked] = useState(false);
+  const [sessionCompleted, setSessionCompleted] = useState(false);
+  const [attemptedCount, setAttemptedCount] = useState(0);
+  const [skippedCount, setSkippedCount] = useState(0);
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [verifiedKey, setVerifiedKey] = useState<{
     isCorrect: boolean;
     correctIndex: number;
+    correctIndices?: number[];
+    numericalAnswer?: number;
     explanation: string;
   } | null>(null);
   const [streak, setStreak] = useState(0);
@@ -3761,12 +4252,45 @@ export const InstantPracticeModal: React.FC<InstantPracticeModalProps> = ({
   useEffect(() => {
     setQIndex(0);
     setSelectedOpt(null);
+    setSelectedOpts([]);
+    setNumericalInput('');
     setChecked(false);
+    setSessionCompleted(false);
+    setAttemptedCount(0);
+    setSkippedCount(0);
     setVerifiedKey(null);
     setVerifyError(null);
     setStreak(0);
     setDifficultyLevel('Easy');
     setScoreCount(0);
+
+    if (!config?.isOpen || (config.customQuestions && config.customQuestions.length > 0)) {
+      return;
+    }
+    let active = true;
+    setLoadingPool(true);
+    void fetchStrippedPyqPack('jee-main-mock-75')
+      .then((items) => {
+        if (!active) return;
+        const targetCanon = canonicalizeNtaChapter(config.chapterOrPaper || '');
+        const matched = items.filter((q) => {
+          const qCanon = canonicalizeNtaChapter(q.chapter);
+          return (
+            targetCanon &&
+            (qCanon === targetCanon ||
+              qCanon.includes(targetCanon) ||
+              targetCanon.includes(qCanon) ||
+              q.subject.toLowerCase() === (config.chapterOrPaper || '').toLowerCase())
+          );
+        });
+        setFetchedPool(matched.length > 0 ? matched.slice(0, 10) : items.slice(0, 10));
+      })
+      .finally(() => {
+        if (active) setLoadingPool(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [config]);
 
   if (!config || !config.isOpen) return null;
@@ -3774,48 +4298,138 @@ export const InstantPracticeModal: React.FC<InstantPracticeModalProps> = ({
   const questionsPool: CBTQuestion[] =
     config.customQuestions && config.customQuestions.length > 0
       ? config.customQuestions
-      : CBT_MOCK_QUESTIONS.slice(0, 10);
+      : fetchedPool;
+
+  if (loadingPool && questionsPool.length === 0) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={config.title}
+        className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+      >
+        <div className="bg-white dark:bg-[#111827] rounded-2xl border border-[#E2E8F0] dark:border-white/[0.08] w-full max-w-md p-8 text-center space-y-3">
+          <Loader2 className="w-6 h-6 animate-spin text-[#2563EB] mx-auto" />
+          <p className="text-sm font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+            Loading key-stripped JEE practice questions...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (questionsPool.length === 0) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={config.title}
+        className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+      >
+        <div className="bg-white dark:bg-[#111827] rounded-2xl border border-[#E2E8F0] dark:border-white/[0.08] w-full max-w-md p-6 text-center space-y-4">
+          <p className="text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+            No questions matched this topic yet.
+          </p>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer"
+          >
+            Close
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const currentQ = questionsPool[qIndex] || questionsPool[0];
+  const isNumericalQ =
+    currentQ.advancedFormat === 'numerical' ||
+    currentQ.section === 'Section B' ||
+    currentQ.options.length === 0;
+  const isMultipleQ = currentQ.advancedFormat === 'multiple';
+  const examBadge = currentQ.examType || 'JEE Main';
+  const markingBadge =
+    examBadge === 'BITSAT'
+      ? '+3 / −1 BITSAT'
+      : examBadge === 'JEE Advanced' && isNumericalQ
+      ? '+4 / 0 Integer'
+      : examBadge === 'JEE Advanced' && isMultipleQ
+      ? '+4 / −2 Partial'
+      : '+4 / −1 NTA';
+
   const resolvedCorrectIndex =
     verifiedKey?.correctIndex ??
     (Number.isInteger(currentQ.correctIndex) ? currentQ.correctIndex : -1);
+  const resolvedCorrectIndices = verifiedKey?.correctIndices ?? currentQ.correctIndices;
+  const resolvedNumericalAnswer = verifiedKey?.numericalAnswer ?? currentQ.numericalAnswer;
+  const resolvedExplanation = verifiedKey?.explanation || currentQ.explanation || '';
   const isCorrect = verifiedKey
     ? verifiedKey.isCorrect
+    : isNumericalQ
+    ? Number.isFinite(Number(numericalInput)) &&
+      typeof resolvedNumericalAnswer === 'number' &&
+      Math.abs(Number(numericalInput) - resolvedNumericalAnswer) <= 0.01
+    : isMultipleQ
+    ? Array.isArray(resolvedCorrectIndices) &&
+      resolvedCorrectIndices.length === selectedOpts.length &&
+      resolvedCorrectIndices.every((idx) => selectedOpts.includes(idx))
     : selectedOpt !== null && selectedOpt === resolvedCorrectIndex;
-  const resolvedExplanation = verifiedKey?.explanation || currentQ.explanation || '';
+
+  const hasSelection = isNumericalQ
+    ? numericalInput.trim() !== ''
+    : isMultipleQ
+    ? selectedOpts.length > 0
+    : selectedOpt !== null;
 
   const handleCheckAnswer = async () => {
-    if (selectedOpt === null || checked || verifying) return;
+    if (!hasSelection || checked || verifying) return;
     setVerifyError(null);
 
     let answerIsCorrect = false;
     let finalCorrectIndex = Number.isInteger(currentQ.correctIndex) ? currentQ.correctIndex : -1;
+    let finalCorrectIndices = currentQ.correctIndices;
+    let finalNumericalAnswer = currentQ.numericalAnswer;
     let finalExplanation = currentQ.explanation || '';
 
-    if (finalCorrectIndex < 0) {
+    const needsServerCheck =
+      isNumericalQ
+        ? typeof finalNumericalAnswer !== 'number'
+        : isMultipleQ
+        ? !Array.isArray(finalCorrectIndices)
+        : finalCorrectIndex < 0;
+
+    if (needsServerCheck || !currentQ.explanation) {
       setVerifying(true);
       const res = await verifySinglePyqAnswerOnServer({
         questionId: currentQ.id,
-        selectedOption: selectedOpt,
+        selectedOption: selectedOpt ?? undefined,
+        selectedOptions: isMultipleQ ? selectedOpts : undefined,
+        numericalValue: isNumericalQ ? numericalInput.trim() : undefined,
       });
       setVerifying(false);
       if (!res.ok) {
-        setVerifyError(res.error.message || 'Unable to verify answer against server key.');
+        setVerifyError(res.error.message || 'Sign in or retry to verify answer against server key.');
         return;
       }
       answerIsCorrect = res.data.isCorrect;
       finalCorrectIndex = res.data.correctIndex;
+      finalCorrectIndices = res.data.correctIndices;
+      finalNumericalAnswer = res.data.numericalAnswer;
       finalExplanation = res.data.explanation || '';
       setVerifiedKey({
         isCorrect: answerIsCorrect,
         correctIndex: finalCorrectIndex,
+        correctIndices: finalCorrectIndices,
+        numericalAnswer: finalNumericalAnswer,
         explanation: finalExplanation,
       });
     } else {
-      answerIsCorrect = selectedOpt === finalCorrectIndex;
+      answerIsCorrect = isCorrect;
     }
 
     setChecked(true);
+    setAttemptedCount((c) => c + 1);
     if (answerIsCorrect) {
       const nextStreak = streak + 1;
       setStreak(nextStreak);
@@ -3831,24 +4445,57 @@ export const InstantPracticeModal: React.FC<InstantPracticeModalProps> = ({
         setDifficultyLevel('Easy');
       }
       if (onRecordMistake) {
+        const recordedAnswer = isNumericalQ
+          ? numericalInput.trim() || 'No numerical entry'
+          : isMultipleQ
+          ? selectedOpts.map((i) => `Option ${String.fromCharCode(65 + i)}`).join(', ') ||
+            'No option selected'
+          : (selectedOpt !== null && currentQ.options[selectedOpt]) ||
+            (selectedOpt !== null ? `Option ${String.fromCharCode(65 + selectedOpt)}` : 'Attempted');
         onRecordMistake(
           {
             ...currentQ,
             correctIndex: finalCorrectIndex >= 0 ? finalCorrectIndex : 0,
+            correctIndices: finalCorrectIndices,
+            numericalAnswer: finalNumericalAnswer,
             explanation: finalExplanation,
           },
-          currentQ.options[selectedOpt] || `Option ${selectedOpt + 1}`
+          recordedAnswer
         );
       }
     }
   };
 
-  const handleNext = () => {
+  const advanceQuestion = (wasSkipped = false) => {
+    if (wasSkipped && !checked) {
+      setSkippedCount((c) => c + 1);
+    }
+    if (qIndex + 1 >= questionsPool.length) {
+      setSessionCompleted(true);
+      return;
+    }
     setSelectedOpt(null);
+    setSelectedOpts([]);
+    setNumericalInput('');
     setChecked(false);
     setVerifiedKey(null);
     setVerifyError(null);
-    setQIndex((idx) => (idx + 1) % questionsPool.length);
+    setQIndex((idx) => idx + 1);
+  };
+
+  const handleRestartSession = () => {
+    setQIndex(0);
+    setSelectedOpt(null);
+    setSelectedOpts([]);
+    setNumericalInput('');
+    setChecked(false);
+    setSessionCompleted(false);
+    setAttemptedCount(0);
+    setSkippedCount(0);
+    setVerifiedKey(null);
+    setVerifyError(null);
+    setScoreCount(0);
+    setStreak(0);
   };
 
   return (
@@ -3861,13 +4508,16 @@ export const InstantPracticeModal: React.FC<InstantPracticeModalProps> = ({
       <div className="bg-white dark:bg-[#111827] rounded-2xl border border-[#E2E8F0] dark:border-white/[0.08] shadow-2xl w-full max-w-2xl p-6 space-y-5 max-h-[90vh] overflow-y-auto">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E2E8F0] dark:border-white/[0.07] pb-3.5">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="px-2.5 py-0.5 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] text-[#0F172A] dark:text-[#F8FAFC] text-[11px] font-semibold uppercase tracking-wider">
                 {config.mode === 'adaptive-drill'
                   ? `Adaptive Drill · ${difficultyLevel}`
                   : config.mode === 'chapter-quiz'
                   ? `${questionsPool.length}-Question Chapter Quiz`
                   : 'Instant-Feedback Paper Solver'}
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-blue-500/10 border border-blue-500/20 text-[#2563EB] dark:text-[#60A5FA] text-[11px] font-semibold">
+                {examBadge} · {markingBadge}
               </span>
               {config.mode === 'adaptive-drill' && (
                 <span className="px-2.5 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-400 text-[11px] font-semibold tabular-nums inline-flex items-center gap-1">
@@ -3896,82 +4546,152 @@ export const InstantPracticeModal: React.FC<InstantPracticeModalProps> = ({
           </div>
         </div>
 
-        <div className="space-y-4">
-          <div className="flex items-center justify-between text-xs text-[#475569] dark:text-[#94A3B8] tabular-nums">
-            <span>
-              Question {qIndex + 1} of {questionsPool.length} · {currentQ.subject} (
-              {currentQ.chapter})
-            </span>
-            <span>+4 / −1 NTA Check</span>
-          </div>
-
-          <div className="text-sm sm:text-base font-medium text-[#0F172A] dark:text-[#F8FAFC] leading-relaxed">
-            <span className="mr-1.5 tabular-nums text-[#475569] dark:text-[#94A3B8]">Q{qIndex + 1}.</span>
-            <MathRichText content={currentQ.stem} inline />
-          </div>
-
-          <div className="space-y-2.5">
-            {currentQ.options.map((opt, idx) => {
-              const isSelected = selectedOpt === idx;
-              let borderStyle =
-                'border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F8FAFF] dark:hover:bg-white/[0.08]';
-              if (isSelected && !checked) {
-                borderStyle =
-                  'border-[#2563EB] bg-blue-500/10 text-[#0F172A] dark:text-[#F8FAFC]';
-              } else if (checked) {
-                if (idx === resolvedCorrectIndex) {
-                  borderStyle =
-                    'border-[#00A86B]/50 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200';
-                } else if (isSelected && idx !== resolvedCorrectIndex) {
-                  borderStyle =
-                    'border-rose-500/50 bg-rose-500/10 text-rose-900 dark:text-rose-200';
-                }
-              }
-
-              return (
-                <button
-                  key={idx}
-                  type="button"
-                  disabled={checked}
-                  onClick={() => setSelectedOpt(idx)}
-                  className={`w-full p-3 rounded-xl border text-left text-xs sm:text-sm font-medium flex items-center justify-between transition-colors cursor-pointer ${borderStyle}`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <strong className="tabular-nums text-xs opacity-75">({['A', 'B', 'C', 'D'][idx]})</strong>
-                    <MathRichText content={opt} inline />
-                  </span>
-                  {checked && idx === resolvedCorrectIndex && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#00A86B] dark:text-emerald-400">
-                      <Check className="w-3.5 h-3.5" />
-                      Correct
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          {verifyError && (
-            <p className="text-xs text-rose-600 dark:text-rose-400 font-medium">{verifyError}</p>
-          )}
-
-          {checked && (
-            <div
-              className={`p-4 rounded-xl border text-xs space-y-1.5 ${
-                isCorrect
-                  ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-900 dark:text-emerald-200'
-                  : 'bg-amber-500/10 border-amber-500/20 text-amber-900 dark:text-amber-200'
-              }`}
-            >
-              <div className="font-semibold">
-                {isCorrect
-                  ? 'Spot On! Step-by-Step Verification:'
-                  : 'Conceptual Trap Detected (Logged to My Mistakes Notebook) — Solution Breakdown:'}
-              </div>
-              <MathRichText content={resolvedExplanation} className="leading-relaxed" />
+        {sessionCompleted ? (
+          <div className="py-6 px-4 rounded-2xl bg-[#F8FAFF] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] text-center space-y-4">
+            <CheckCircle2 className="w-10 h-10 text-[#00A86B] mx-auto" />
+            <div className="space-y-1">
+              <h4 className="text-lg font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                Practice Session Complete!
+              </h4>
+              <p className="text-xs text-[#475569] dark:text-[#94A3B8] tabular-nums">
+                Correct: {scoreCount} · Attempted: {attemptedCount} · Skipped: {skippedCount} · Total: {questionsPool.length}
+              </p>
             </div>
-          )}
-        </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleRestartSession}
+                className="px-4 py-2 rounded-xl border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#111827] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer"
+              >
+                Practice Again
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-4 py-2 rounded-xl btn-brand text-xs font-semibold cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between text-xs text-[#475569] dark:text-[#94A3B8] tabular-nums">
+              <span>
+                Question {qIndex + 1} of {questionsPool.length} · {currentQ.subject} (
+                {currentQ.chapter})
+              </span>
+              <span>{markingBadge}</span>
+            </div>
+
+            <div className="text-sm sm:text-base font-medium text-[#0F172A] dark:text-[#F8FAFC] leading-relaxed">
+              <span className="mr-1.5 tabular-nums text-[#475569] dark:text-[#94A3B8]">Q{qIndex + 1}.</span>
+              <MathRichText content={currentQ.stem} inline />
+            </div>
+
+            {isNumericalQ ? (
+              <div className="space-y-2 max-w-sm">
+                <label className="block text-xs font-semibold text-[#475569] dark:text-[#94A3B8]">
+                  Enter Numerical Value:
+                </label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  disabled={checked}
+                  value={numericalInput}
+                  onChange={(e) => setNumericalInput(e.target.value.replace(/[^0-9.-]/g, ''))}
+                  placeholder="e.g., 72 or 2.05"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2E8F0] dark:border-white/[0.1] bg-[#F8FAFF] dark:bg-[#1E293B] text-sm font-semibold tabular-nums text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:border-[#2563EB]"
+                />
+                {checked && typeof resolvedNumericalAnswer === 'number' && (
+                  <div className="text-xs font-semibold text-[#00A86B] dark:text-emerald-400">
+                    Official Answer: {resolvedNumericalAnswer}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {isMultipleQ && (
+                  <p className="text-[11px] font-semibold text-[#2563EB] dark:text-[#60A5FA]">
+                    One or More Than One Correct — select all matching options:
+                  </p>
+                )}
+                {currentQ.options.map((opt, idx) => {
+                  const isSelected = isMultipleQ
+                    ? selectedOpts.includes(idx)
+                    : selectedOpt === idx;
+                  const isRightOpt = isMultipleQ
+                    ? Boolean(resolvedCorrectIndices?.includes(idx))
+                    : idx === resolvedCorrectIndex;
+                  let borderStyle =
+                    'border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC] hover:bg-[#F8FAFF] dark:hover:bg-white/[0.08]';
+                  if (isSelected && !checked) {
+                    borderStyle =
+                      'border-[#2563EB] bg-blue-500/10 text-[#0F172A] dark:text-[#F8FAFC]';
+                  } else if (checked) {
+                    if (isRightOpt) {
+                      borderStyle =
+                        'border-[#00A86B]/50 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200';
+                    } else if (isSelected && !isRightOpt) {
+                      borderStyle =
+                        'border-rose-500/50 bg-rose-500/10 text-rose-900 dark:text-rose-200';
+                    }
+                  }
+
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      disabled={checked}
+                      onClick={() => {
+                        if (isMultipleQ) {
+                          setSelectedOpts((prev) =>
+                            prev.includes(idx) ? prev.filter((x) => x !== idx) : [...prev, idx].sort((a, b) => a - b)
+                          );
+                        } else {
+                          setSelectedOpt(idx);
+                        }
+                      }}
+                      className={`w-full p-3 rounded-xl border text-left text-xs sm:text-sm font-medium flex items-center justify-between transition-colors cursor-pointer ${borderStyle}`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <strong className="tabular-nums text-xs opacity-75">({['A', 'B', 'C', 'D'][idx]})</strong>
+                        <MathRichText content={opt} inline />
+                      </span>
+                      {checked && isRightOpt && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#00A86B] dark:text-emerald-400">
+                          <Check className="w-3.5 h-3.5" />
+                          Correct
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {verifyError && (
+              <p className="text-xs text-rose-600 dark:text-rose-400 font-medium">{verifyError}</p>
+            )}
+
+            {checked && (
+              <div
+                className={`p-4 rounded-xl border text-xs space-y-1.5 ${
+                  isCorrect
+                    ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-900 dark:text-emerald-200'
+                    : 'bg-amber-500/10 border-amber-500/20 text-amber-900 dark:text-amber-200'
+                }`}
+              >
+                <div className="font-semibold">
+                  {isCorrect
+                    ? 'Spot On! Step-by-Step Verification:'
+                    : 'Conceptual Trap Detected (Logged to My Mistakes Notebook) — Solution Breakdown:'}
+                </div>
+                <MathRichText content={resolvedExplanation} className="leading-relaxed" />
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-[#E2E8F0] dark:border-white/[0.07]">
           <button
@@ -3985,26 +4705,37 @@ export const InstantPracticeModal: React.FC<InstantPracticeModalProps> = ({
             Switch to Full 75-Q NTA CBT Mode →
           </button>
 
-          <div className="flex items-center gap-2">
-            {!checked ? (
-              <button
-                type="button"
-                disabled={selectedOpt === null || verifying}
-                onClick={handleCheckAnswer}
-                className="px-5 py-2.5 rounded-xl btn-brand disabled:opacity-50 text-xs font-semibold transition-colors cursor-pointer"
-              >
-                {verifying ? 'Verifying...' : 'Check Answer'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={handleNext}
-                className="px-5 py-2.5 rounded-xl btn-brand text-xs font-semibold transition-colors cursor-pointer"
-              >
-                Next Question →
-              </button>
-            )}
-          </div>
+          {!sessionCompleted && (
+            <div className="flex items-center gap-2">
+              {!checked && (
+                <button
+                  type="button"
+                  onClick={() => advanceQuestion(true)}
+                  className="px-4 py-2.5 rounded-xl border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#1E293B] text-xs font-semibold text-[#475569] dark:text-[#94A3B8] hover:text-[#0F172A] dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  Skip / Next →
+                </button>
+              )}
+              {!checked ? (
+                <button
+                  type="button"
+                  disabled={!hasSelection || verifying}
+                  onClick={handleCheckAnswer}
+                  className="px-5 py-2.5 rounded-xl btn-brand disabled:opacity-50 text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  {verifying ? 'Verifying...' : 'Check Answer'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => advanceQuestion(false)}
+                  className="px-5 py-2.5 rounded-xl btn-brand text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  {qIndex + 1 >= questionsPool.length ? 'Finish Session →' : 'Next Question →'}
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

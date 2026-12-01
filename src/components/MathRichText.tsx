@@ -4,6 +4,7 @@ import remarkMath from 'remark-math';
 import remarkGfm from 'remark-gfm';
 import rehypeKatex from 'rehype-katex';
 import katex from 'katex';
+import { escapeXmlText } from '../utils/svgSanitizer';
 
 interface MathRichTextProps {
   content: string;
@@ -13,16 +14,35 @@ interface MathRichTextProps {
 }
 
 /**
+ * Prevents arithmetic multiplication asterisks inside formulas like `2*pi*epsilon_0*r`
+ * from being parsed as Markdown `*italic*` spans while preserving real `**bold**` and `*italic*`.
+ */
+function protectArithmeticAsterisks(input: string): string {
+  const protectedInline: string[] = [];
+  let text = input.replace(/\$\$[\s\S]+?\$\$|\$[^$\n]+?\$/g, (m) => {
+    const token = `__MATH_SPAN_${protectedInline.length}__`;
+    protectedInline.push(m);
+    return token;
+  });
+
+  // Only escape single `*` directly flanked by identifier/digit characters (not whitespace or `**`)
+  text = text.replace(/(?<=[A-Za-z0-9_)])\*(?=[A-Za-z0-9_(])/g, '\\*');
+
+  return text.replace(/__MATH_SPAN_(\d+)__/g, (_m, idx) => protectedInline[Number(idx)] || '');
+}
+
+/**
  * Normalizes LaTeX delimiters:
  * - Converts \[ ... \] into $$ ... $$
  * - Converts \( ... \) into $ ... $
  */
 export function normalizeLatexDelimiters(input: string): string {
   if (!input) return '';
-  return input
+  const delimited = input
     .replace(/\\\[([\s\S]+?)\\\]/g, (_m, inner) => `$$${inner.trim()}$$`)
     .replace(/\\\(([\s\S]+?)\\\)/g, (_m, inner) => `$${inner.trim()}$`)
     .replace(/\\text\{([A-Za-z]+)\\cdot\s*([A-Za-z]+)\}/g, '\\text{$1}\\cdot\\text{$2}');
+  return protectArithmeticAsterisks(delimited);
 }
 
 export function renderLatexSegment(latex: string, displayMode = false): string {
@@ -34,7 +54,7 @@ export function renderLatexSegment(latex: string, displayMode = false): string {
       trust: false,
     });
   } catch {
-    return latex;
+    return escapeXmlText(latex);
   }
 }
 

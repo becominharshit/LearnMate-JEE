@@ -251,37 +251,55 @@ ingestionRouter.post('/youtube', async (req: AuthenticatedRequest, res: Response
   let thumbnailUrl = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
   let oembedVerified = false;
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
-    const oembedResp = await fetch(
-      `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
-      { signal: controller.signal }
-    );
-    clearTimeout(timer);
-    if (oembedResp.ok) {
-      const data = (await oembedResp.json()) as {
-        title?: string;
-        author_name?: string;
-        thumbnail_url?: string;
-      };
-      if (data.title && !oembedTitle) oembedTitle = data.title;
-      if (data.author_name) authorName = data.author_name;
-      if (data.thumbnail_url) thumbnailUrl = data.thumbnail_url;
-      oembedVerified = true;
-    }
-  } catch {
-    // oEmbed optional if offline
-  }
-
   const cleanTranscript = String(transcriptText || '').trim();
   let parsedSegments = parseSrtVttOrTimestampTranscript(cleanTranscript);
   let extractedVia = 'user_transcript';
 
-  // If URL-only without pasted transcript, try genuine public YouTube timedtext captionTracks,
+  const fetchOembedMetadata = async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const oembedResp = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
+        { signal: controller.signal }
+      );
+      if (oembedResp.ok) {
+        const data = (await oembedResp.json()) as {
+          title?: string;
+          author_name?: string;
+          thumbnail_url?: string;
+        };
+        if (data.title && !oembedTitle) oembedTitle = data.title;
+        if (data.author_name) authorName = data.author_name;
+        if (data.thumbnail_url) thumbnailUrl = data.thumbnail_url;
+        oembedVerified = true;
+      }
+    } catch {
+      // oEmbed optional if offline
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // If URL-only without pasted transcript, run oEmbed + YouTube timedtext captionTracks concurrently,
   // then fall back to Gemini multimodal video transcription via FileURI.
+  if (cleanTranscript) {
+    await fetchOembedMetadata();
+  }
   if (!cleanTranscript) {
-    const autoCaptions = await fetchAuthorizedYouTubeCaptions(videoId);
+    const [_oembedRes, captionsRes] = await Promise.allSettled([
+      fetchOembedMetadata(),
+      Promise.race([
+        fetchAuthorizedYouTubeCaptions(videoId),
+        new Promise<typeof parsedSegments>((resolve) =>
+          setTimeout(() => resolve([]), 8000)
+        ),
+      ]),
+    ]);
+    const autoCaptions =
+      captionsRes.status === 'fulfilled' && Array.isArray(captionsRes.value)
+        ? captionsRes.value
+        : [];
     if (autoCaptions.length > 0) {
       parsedSegments = autoCaptions;
       extractedVia = 'youtube_caption_tracks';

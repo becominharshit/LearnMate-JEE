@@ -13,6 +13,10 @@ import { CBTQuestion, ErrorRootCauseTag } from '../../utils/jeeEngine';
 import { MathRichText } from '../MathRichText';
 import { MistakeNotebookEntry } from '../RevisePracticeProgressCBT';
 import { generateConceptMisconceptionDiagnostic } from '../../services/learningLoopService';
+import {
+  MistakeReteachPayload,
+  requestMistakeReteachApi,
+} from '../../services/workspaceService';
 
 const ROOT_CAUSE_TAGS: {
   id: ErrorRootCauseTag;
@@ -82,8 +86,44 @@ export const MistakeBookView: React.FC<MistakeBookViewProps> = ({
     'All' | 'Physics' | 'Chemistry' | 'Mathematics'
   >('All');
   const [activeReteachId, setActiveReteachId] = useState<string | null>(null);
+  const [aiReteachById, setAiReteachById] = useState<Record<string, MistakeReteachPayload>>({});
+  const [reteachLoadingId, setReteachLoadingId] = useState<string | null>(null);
+  const [reteachErrorById, setReteachErrorById] = useState<Record<string, string>>({});
   const [recheckSelectionById, setRecheckSelectionById] = useState<Record<string, number>>({});
   const [recheckFeedbackById, setRecheckFeedbackById] = useState<Record<string, 'passed' | 'failed'>>({});
+
+  const loadAiReteach = async (entry: MistakeNotebookEntry, force = false) => {
+    if (!force && aiReteachById[entry.id]) return;
+    setReteachLoadingId(entry.id);
+    setReteachErrorById((prev) => {
+      const next = { ...prev };
+      delete next[entry.id];
+      return next;
+    });
+    const res = await requestMistakeReteachApi({
+      subject: entry.question.subject,
+      chapter: entry.question.chapter,
+      rootCause: entry.rootCauseTag,
+      stem: entry.question.stem,
+      userAnswer: entry.userAnswer,
+      correctAnswer:
+        typeof entry.question.numericalAnswer === 'number'
+          ? String(entry.question.numericalAnswer)
+          : typeof entry.question.correctIndex === 'number'
+          ? entry.question.options?.[entry.question.correctIndex]
+          : undefined,
+      explanation: entry.question.explanation,
+    });
+    setReteachLoadingId((cur) => (cur === entry.id ? null : cur));
+    if (res.ok) {
+      setAiReteachById((prev) => ({ ...prev, [entry.id]: res.data }));
+    } else {
+      setReteachErrorById((prev) => ({
+        ...prev,
+        [entry.id]: res.error || 'Unable to generate AI misconception diagnostic right now.',
+      }));
+    }
+  };
 
   const filtered = allMistakes.filter((m) => {
     const matchesSubj = filterSubject === 'All' || m.question.subject === filterSubject;
@@ -177,13 +217,17 @@ export const MistakeBookView: React.FC<MistakeBookViewProps> = ({
           {filtered.map((entry) => {
             const activeCause = entry.rootCauseTag;
             const causeMeta = ROOT_CAUSE_TAGS.find((t) => t.id === activeCause);
-            const diagnosis = generateConceptMisconceptionDiagnostic({
+            const aiDiag = aiReteachById[entry.id];
+            const isLoadingReteach = reteachLoadingId === entry.id;
+            const reteachError = reteachErrorById[entry.id];
+            const fallbackDiag = generateConceptMisconceptionDiagnostic({
               subject: entry.question.subject,
               chapter: entry.question.chapter,
               rootCause: activeCause,
               stem: entry.question.stem,
               userAnswer: entry.userAnswer,
             });
+            const diagnosis = aiDiag || fallbackDiag;
             const isReteachOpen = activeReteachId === entry.id;
             const chosenCheck = recheckSelectionById[entry.id];
             const checkFeedback = recheckFeedbackById[entry.id];
@@ -236,7 +280,13 @@ export const MistakeBookView: React.FC<MistakeBookViewProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setActiveReteachId(isReteachOpen ? null : entry.id)}
+                      onClick={() => {
+                        const nextOpen = !isReteachOpen;
+                        setActiveReteachId(nextOpen ? entry.id : null);
+                        if (nextOpen) {
+                          void loadAiReteach(entry);
+                        }
+                      }}
                       className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer border transition-colors duration-150 ${
                         isReteachOpen
                           ? 'border-transparent btn-brand font-semibold'
@@ -250,11 +300,19 @@ export const MistakeBookView: React.FC<MistakeBookViewProps> = ({
                       <>
                         <button
                           type="button"
-                          onClick={() => onVerifyMistakeRecheck(entry.id, true)}
-                          className="px-2.5 py-1.5 rounded-lg border border-emerald-500/30 bg-[#F8FAFF] dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-slate-700 text-[#00A86B] dark:text-emerald-400 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors duration-150"
+                          disabled={checkFeedback === 'passed'}
+                          onClick={() => {
+                            if (checkFeedback === 'passed') return;
+                            setRecheckFeedbackById((prev) => ({
+                              ...prev,
+                              [entry.id]: 'passed',
+                            }));
+                            onVerifyMistakeRecheck(entry.id, true);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg border border-emerald-500/30 bg-[#F8FAFF] dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-slate-700 text-[#00A86B] dark:text-emerald-400 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          Pass (+8%)
+                          {checkFeedback === 'passed' ? 'Verified (+8%)' : 'Pass (+8%)'}
                         </button>
                         <button
                           type="button"
@@ -279,15 +337,39 @@ export const MistakeBookView: React.FC<MistakeBookViewProps> = ({
 
                 {isReteachOpen && (
                   <div className="p-4 rounded-xl bg-[#F8FAFF] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] space-y-3 text-xs">
+                    {isLoadingReteach && (
+                      <div className="p-3 rounded-lg bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] flex items-center gap-2 text-[#2563EB] dark:text-blue-400 font-medium">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Generating JEE-grounded AI diagnosis for this question...</span>
+                      </div>
+                    )}
+                    {reteachError && !isLoadingReteach && (
+                      <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/25 flex flex-wrap items-center justify-between gap-2 text-amber-700 dark:text-amber-300">
+                        <span>AI Reteach unavailable ({reteachError}). Showing structured concept guide.</span>
+                        <button
+                          type="button"
+                          onClick={() => void loadAiReteach(entry, true)}
+                          className="px-2.5 py-1 rounded-md bg-amber-600 text-white text-[11px] font-semibold cursor-pointer"
+                        >
+                          Retry AI Reteach
+                        </button>
+                      </div>
+                    )}
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="font-semibold text-[#0F172A] dark:text-[#F8FAFC] flex items-center gap-1.5">
-                        <Zap className="w-4 h-4 text-amber-500" />
-                        <span>{diagnosis.headline}</span>
+                        <Zap className="w-4 h-4 text-amber-500 shrink-0" />
+                        <MathRichText content={diagnosis.headline} />
                       </div>
                       <span className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                        Trap: {diagnosis.likelyTrap}
+                        Trap: <MathRichText content={diagnosis.likelyTrap} />
                       </span>
                     </div>
+
+                    {aiDiag?.conceptSummary && (
+                      <div className="p-2.5 rounded-lg bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] text-[#0F172A] dark:text-[#F8FAFC]">
+                        <MathRichText content={aiDiag.conceptSummary} />
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                       {diagnosis.reteachSteps.map((step, sIdx) => (
@@ -305,7 +387,7 @@ export const MistakeBookView: React.FC<MistakeBookViewProps> = ({
 
                     <div className="pt-2 border-t border-[#E2E8F0] dark:border-white/[0.08] space-y-2">
                       <div className="font-medium text-[#0F172A] dark:text-[#F8FAFC]">
-                        Recheck: {diagnosis.recheckPrompt}
+                        Recheck: <MathRichText content={diagnosis.recheckPrompt} />
                       </div>
                       <div className="flex flex-wrap gap-2">
                         {diagnosis.recheckChoices.map((choice, cIdx) => {
@@ -318,11 +400,12 @@ export const MistakeBookView: React.FC<MistakeBookViewProps> = ({
                               onClick={() => {
                                 setRecheckSelectionById((prev) => ({ ...prev, [entry.id]: cIdx }));
                                 const passed = cIdx === diagnosis.correctChoiceIndex;
+                                const alreadyPassed = recheckFeedbackById[entry.id] === 'passed';
                                 setRecheckFeedbackById((prev) => ({
                                   ...prev,
                                   [entry.id]: passed ? 'passed' : 'failed',
                                 }));
-                                if (onVerifyMistakeRecheck) {
+                                if (onVerifyMistakeRecheck && !(passed && alreadyPassed)) {
                                   onVerifyMistakeRecheck(entry.id, passed);
                                 }
                               }}
@@ -334,22 +417,29 @@ export const MistakeBookView: React.FC<MistakeBookViewProps> = ({
                                   : 'border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#111827] text-slate-800 dark:text-slate-200 hover:bg-[#F1F5F9] dark:hover:bg-slate-700'
                               }`}
                             >
-                              {choice}
+                              <MathRichText content={choice} />
                             </button>
                           );
                         })}
                       </div>
                       {checkFeedback && (
                         <div
-                          className={`font-semibold ${
+                          className={`space-y-1 font-semibold ${
                             checkFeedback === 'passed'
                               ? 'text-[#00A86B] dark:text-emerald-400'
                               : 'text-amber-600 dark:text-amber-400'
                           }`}
                         >
-                          {checkFeedback === 'passed'
-                            ? 'Passed (+8% mastery, SM-2 updated).'
-                            : 'Review steps above; reset to 1d.'}
+                          <div>
+                            {checkFeedback === 'passed'
+                              ? 'Passed (+8% mastery, SM-2 updated).'
+                              : 'Review steps above; reset to 1d.'}
+                          </div>
+                          {aiDiag?.checkExplanation && (
+                            <div className="font-normal text-[#475569] dark:text-[#94A3B8]">
+                              <MathRichText content={aiDiag.checkExplanation} />
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>

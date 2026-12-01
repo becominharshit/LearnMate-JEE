@@ -12,6 +12,7 @@ import { getModelRoutingConfig, getValidatedGenAIClient } from '../coreStudyEngi
 
 const MAX_WS_PAYLOAD_BYTES = 1024 * 1024; // 1 MB per frame
 const WS_IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
+const WS_AUTH_TIMEOUT_MS = 5000; // 5 seconds for initial encrypted frame auth
 
 function safeWsSend(ws: WebSocket, payload: Record<string, unknown>): void {
   if (ws.readyState === ws.OPEN) {
@@ -23,15 +24,7 @@ export function extractWsAuthToken(request: http.IncomingMessage): string {
   if (request.headers.authorization) {
     return String(request.headers.authorization);
   }
-  const protocolHeader = request.headers['sec-websocket-protocol'];
-  if (typeof protocolHeader === 'string') {
-    const parts = protocolHeader.split(',').map((p) => p.trim());
-    const authProto = parts.find((p) => p.startsWith('learnmate-auth.'));
-    if (authProto) {
-      return `Bearer ${authProto.slice('learnmate-auth.'.length)}`;
-    }
-  }
-  // Security: Query-string ?token= URL credentials are intentionally unsupported.
+  // Security: JWTs in query strings (?token=) or Sec-WebSocket-Protocol headers are rejected to avoid log/proxy leaks.
   return '';
 }
 
@@ -78,12 +71,10 @@ export function attachVoiceLiveWebSocketServer(server: http.Server): WebSocketSe
     noServer: true,
     maxPayload: MAX_WS_PAYLOAD_BYTES,
     handleProtocols: (protocols: Set<string>) => {
-      for (const proto of protocols) {
-        if (proto.startsWith('learnmate-auth.')) {
-          return proto;
-        }
+      if (protocols.has('learnmate-live-v1')) {
+        return 'learnmate-live-v1';
       }
-      return protocols.values().next().value || false;
+      return false;
     },
   });
 
@@ -108,43 +99,44 @@ export function attachVoiceLiveWebSocketServer(server: http.Server): WebSocketSe
       return;
     }
 
-    const rawToken = extractWsAuthToken(request);
-    const verification = await verifyStudentToken(rawToken);
-    if (!verification.valid || !verification.uid || verification.uid === 'anonymous') {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    // Reject legacy Sec-WebSocket-Protocol JWT leakage immediately
+    const protoHeader = String(request.headers['sec-websocket-protocol'] || '');
+    if (protoHeader.includes('learnmate-auth.')) {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
       socket.destroy();
       return;
     }
 
-    const fingerprint = computeRequestFingerprint(request, verification.uid);
-    const bucket = await consumeTokenBucketDistributed(fingerprint);
-    if (!bucket.allowed) {
-      socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-
-    try {
-      const quotaResult = await consumeDailyUidQuota(verification.uid, 900);
-      if (!quotaResult.allowed) {
+    const headerToken = extractWsAuthToken(request);
+    if (headerToken) {
+      const verification = await verifyStudentToken(headerToken);
+      if (!verification.valid || !verification.uid || verification.uid === 'anonymous') {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const fingerprint = computeRequestFingerprint(request, verification.uid);
+      const bucket = await consumeTokenBucketDistributed(fingerprint);
+      if (!bucket.allowed) {
         socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
         socket.destroy();
         return;
       }
-    } catch (err) {
-      logStructuredEvent('warn', 'ws_quota_fallback', {
-        uid: verification.uid.slice(0, 6),
-        message: (err as any)?.message || 'Quota check fell back gracefully',
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request, verification.uid);
       });
+      return;
     }
 
+    // Standard browser WebSocket upgrade: authenticate via first encrypted frame `{ type: 'auth', token }`
     wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit('connection', ws, request, verification.uid);
+      wss.emit('connection', ws, request, undefined);
     });
   });
 
-  wss.on('connection', async (clientWs: WebSocket, request: http.IncomingMessage, uid?: string) => {
+  wss.on('connection', async (clientWs: WebSocket, request: http.IncomingMessage, preVerifiedUid?: string) => {
     let liveSession: any = null;
+    let uid = preVerifiedUid || '';
     let lastActivityAt = Date.now();
     let isAlive = true;
 
@@ -160,6 +152,87 @@ export function attachVoiceLiveWebSocketServer(server: http.Server): WebSocketSe
     clientWs.on('pong', () => {
       isAlive = true;
     });
+
+    if (!uid) {
+      try {
+        uid = await new Promise<string>((resolve, reject) => {
+          const authTimeout = setTimeout(() => {
+            cleanup();
+            reject(new Error('AUTH_TIMEOUT'));
+          }, WS_AUTH_TIMEOUT_MS);
+
+          const onMessage = async (raw: WebSocket.RawData) => {
+            try {
+              const parsed = JSON.parse(raw.toString());
+              if (parsed?.type !== 'auth' || typeof parsed?.token !== 'string' || !parsed.token.trim()) {
+                return;
+              }
+              const verification = await verifyStudentToken(`Bearer ${parsed.token.trim()}`);
+              if (!verification.valid || !verification.uid || verification.uid === 'anonymous') {
+                cleanup();
+                reject(new Error('AUTH_INVALID'));
+                return;
+              }
+              cleanup();
+              resolve(verification.uid);
+            } catch {
+              // ignore non-JSON auth frame
+            }
+          };
+
+          const onClose = () => {
+            cleanup();
+            reject(new Error('CLOSED_BEFORE_AUTH'));
+          };
+
+          const cleanup = () => {
+            clearTimeout(authTimeout);
+            clientWs.off('message', onMessage);
+            clientWs.off('close', onClose);
+          };
+
+          clientWs.on('message', onMessage);
+          clientWs.on('close', onClose);
+        });
+      } catch (err: any) {
+        safeWsSend(clientWs, {
+          errorCode: 'AUTH_REQUIRED',
+          error: 'WebSocket authentication required. Live audio unavailable.',
+        });
+        if (clientWs.readyState === clientWs.OPEN) {
+          clientWs.close(4401, String(err?.message || 'Unauthorized').slice(0, 100));
+        }
+        return;
+      }
+
+      const fingerprint = computeRequestFingerprint(request, uid);
+      const bucket = await consumeTokenBucketDistributed(fingerprint);
+      if (!bucket.allowed) {
+        safeWsSend(clientWs, {
+          errorCode: 'RATE_LIMITED',
+          error: 'Too many live voice sessions. Please wait a moment.',
+        });
+        clientWs.close(1013, 'Rate limited');
+        return;
+      }
+    }
+
+    try {
+      const quotaResult = await consumeDailyUidQuota(uid, 900);
+      if (!quotaResult.allowed) {
+        safeWsSend(clientWs, {
+          errorCode: 'DAILY_QUOTA_EXCEEDED',
+          error: 'Daily AI tutor quota reached.',
+        });
+        clientWs.close(1008, 'Quota exceeded');
+        return;
+      }
+    } catch (err) {
+      logStructuredEvent('warn', 'ws_quota_fallback', {
+        uid: uid.slice(0, 6),
+        message: (err as any)?.message || 'Quota check fell back gracefully',
+      });
+    }
 
     const heartbeatTimer = setInterval(() => {
       if (Date.now() - lastActivityAt > WS_IDLE_TIMEOUT_MS) {
@@ -195,11 +268,19 @@ export function attachVoiceLiveWebSocketServer(server: http.Server): WebSocketSe
               prebuiltVoiceConfig: { voiceName: personaCfg.voiceName },
             },
           },
-          systemInstruction: personaCfg.systemInstruction,
+          systemInstruction: {
+            parts: [{ text: personaCfg.systemInstruction }],
+          },
         },
         callbacks: {
           onmessage: (message: LiveServerMessage) => {
             lastActivityAt = Date.now();
+            if (message.goAway) {
+              safeWsSend(clientWs, {
+                goAway: true,
+                timeLeft: message.goAway.timeLeft,
+              });
+            }
             const content = message.serverContent;
             if (content?.inputTranscription?.text) {
               safeWsSend(clientWs, { inputTranscript: content.inputTranscription.text });
@@ -214,6 +295,9 @@ export function attachVoiceLiveWebSocketServer(server: http.Server): WebSocketSe
             }
             if (content?.interrupted) {
               safeWsSend(clientWs, { interrupted: true });
+            }
+            if (content?.turnComplete) {
+              safeWsSend(clientWs, { turnComplete: true });
             }
           },
           onerror: (err: any) => {
@@ -266,6 +350,16 @@ export function attachVoiceLiveWebSocketServer(server: http.Server): WebSocketSe
               .then((s) =>
                 s.sendRealtimeInput({
                   text: msg.text.slice(0, 4000),
+                })
+              )
+              .catch(() => {
+                // handled in close/onerror
+              });
+          } else if (msg?.audioStreamEnd === true) {
+            sessionPromise
+              .then((s) =>
+                s.sendRealtimeInput({
+                  audioStreamEnd: true,
                 })
               )
               .catch(() => {

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
   Sliders,
@@ -14,11 +14,8 @@ import {
   buildBalancedCustomTestQuestions,
   filterCustomTestQuestions,
 } from '../../utils/jeeEngine';
-import {
-  JEE_SYLLABUS_DATA,
-  CBT_MOCK_QUESTIONS,
-  JEE_ADVANCED_PAPER_QUESTIONS,
-} from '../../data/jeeInitialContent';
+import { JEE_SYLLABUS_DATA } from '../../data/jeeInitialContent';
+import { fetchAllStrippedPyqQuestions } from '../../services/pyqBankClient';
 import { MistakeNotebookEntry } from '../RevisePracticeProgressCBT';
 
 export interface CustomTestConfig {
@@ -45,6 +42,7 @@ export const CustomTestGeneratorModal: React.FC<CustomTestGeneratorModalProps> =
   onClose,
   onLaunchCustomCBT,
 }) => {
+  const [serverPool, setServerPool] = useState<CBTQuestion[]>([]);
   const [selectedSubjects, setSelectedSubjects] = useState<
     ('Physics' | 'Chemistry' | 'Mathematics')[]
   >(['Physics', 'Chemistry', 'Mathematics']);
@@ -59,13 +57,24 @@ export const CustomTestGeneratorModal: React.FC<CustomTestGeneratorModalProps> =
   const [durationMinutes, setDurationMinutes] = useState<number>(60);
   const [subjectTab, setSubjectTab] = useState<'Physics' | 'Chemistry' | 'Mathematics'>('Physics');
 
+  useEffect(() => {
+    if (!isOpen || serverPool.length > 0) return;
+    let active = true;
+    void fetchAllStrippedPyqQuestions().then((items) => {
+      if (active && items.length > 0) setServerPool(items);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, serverPool.length]);
+
   const availableChapters = useMemo(() => {
     return JEE_SYLLABUS_DATA.filter((ch) => ch.subject === subjectTab);
   }, [subjectTab]);
 
   const matchedPool = useMemo(() => {
     return filterCustomTestQuestions({
-      basePool: [...CBT_MOCK_QUESTIONS, ...JEE_ADVANCED_PAPER_QUESTIONS],
+      basePool: serverPool,
       mistakesPool: mistakesNotebook.map((m) => m.question),
       selectedSubjects,
       selectedChapters,
@@ -73,6 +82,7 @@ export const CustomTestGeneratorModal: React.FC<CustomTestGeneratorModalProps> =
       questionTypeFilter,
     });
   }, [
+    serverPool,
     mistakesNotebook,
     selectedSubjects,
     selectedChapters,
@@ -100,6 +110,9 @@ export const CustomTestGeneratorModal: React.FC<CustomTestGeneratorModalProps> =
     );
   };
 
+  const effectiveQuestionCount =
+    matchedPool.length > 0 ? Math.min(questionCount, matchedPool.length) : 0;
+
   const handleBuildAndLaunch = () => {
     if (matchedPool.length === 0) {
       return;
@@ -108,7 +121,7 @@ export const CustomTestGeneratorModal: React.FC<CustomTestGeneratorModalProps> =
     const finalQuestions = buildBalancedCustomTestQuestions({
       pool: matchedPool,
       selectedSubjects,
-      questionCount,
+      questionCount: effectiveQuestionCount,
       groupBySubject: true,
     });
 
@@ -246,22 +259,29 @@ export const CustomTestGeneratorModal: React.FC<CustomTestGeneratorModalProps> =
                   Total Questions
                 </span>
                 <span className="tabular-nums text-xs text-[#0F172A] dark:text-[#F8FAFC]">
-                  {questionCount} Qs · {questionCount * 4} Marks
+                  {effectiveQuestionCount > 0 ? effectiveQuestionCount : questionCount} Qs ·{' '}
+                  {(effectiveQuestionCount > 0 ? effectiveQuestionCount : questionCount) * 4} Marks
+                  {matchedPool.length > 0 && questionCount > matchedPool.length && (
+                    <span className="text-[#475569] dark:text-[#94A3B8] font-normal">
+                      {' '}
+                      (capped at {matchedPool.length})
+                    </span>
+                  )}
                 </span>
               </div>
               <input
                 type="range"
-                min={10}
-                max={75}
-                step={5}
-                value={questionCount}
+                min={matchedPool.length > 0 ? Math.min(5, matchedPool.length) : 5}
+                max={matchedPool.length > 0 ? Math.max(5, Math.min(75, matchedPool.length)) : 75}
+                step={matchedPool.length > 0 && matchedPool.length < 10 ? 1 : 5}
+                value={effectiveQuestionCount > 0 ? effectiveQuestionCount : Math.min(questionCount, 75)}
                 onChange={(e) => setQuestionCount(Number(e.target.value))}
                 className="w-full accent-[#2563EB] cursor-pointer"
               />
               <div className="flex justify-between text-[10px] font-medium text-[#475569] dark:text-[#94A3B8] mt-1 tabular-nums">
-                <span>10 Qs</span>
-                <span>30 Qs</span>
-                <span>75 Qs</span>
+                <span>{matchedPool.length > 0 ? Math.min(5, matchedPool.length) : 5} Qs</span>
+                <span>{matchedPool.length > 0 ? Math.max(5, Math.round(Math.min(75, matchedPool.length) / 2)) : 30} Qs</span>
+                <span>{matchedPool.length > 0 ? Math.min(75, matchedPool.length) : 75} Qs</span>
               </div>
             </div>
 
@@ -377,7 +397,9 @@ export const CustomTestGeneratorModal: React.FC<CustomTestGeneratorModalProps> =
                   : 'text-[#00A86B]'
               }`}
             >
-              {matchedPool.length} matching questions
+              {matchedPool.length > 0
+                ? `Showing ${effectiveQuestionCount} of ${matchedPool.length} matching questions`
+                : '0 matching questions'}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -395,7 +417,7 @@ export const CustomTestGeneratorModal: React.FC<CustomTestGeneratorModalProps> =
               className="px-4 py-2 rounded-lg btn-brand disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold inline-flex items-center gap-2 transition-colors duration-150 cursor-pointer"
             >
               <Play className="w-3.5 h-3.5" />
-              Launch Custom CBT Test ({questionCount} Qs)
+              Launch Custom CBT Test ({effectiveQuestionCount} Qs)
             </button>
           </div>
         </div>

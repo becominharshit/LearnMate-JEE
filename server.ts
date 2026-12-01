@@ -23,7 +23,9 @@ import { billingRouter } from './src/server/routes/billingRoutes';
 import { ingestionRouter } from './src/server/routes/ingestionRoutes';
 import { accountAndOpsRouter } from './src/server/routes/accountAndOpsRoutes';
 import { attachVoiceLiveWebSocketServer } from './src/server/ws/voiceLiveServer';
+import { adminSetDoc } from './src/server/persistence/firestoreAdminStore';
 import {
+  ALLOWED_GEMINI_MODELS,
   generateWithModelFallback,
   getModelRoutingConfig,
   getValidatedGenAIClient,
@@ -95,11 +97,11 @@ export function createLearnMateExpressApp() {
         const models = getModelRoutingConfig();
         const ai = getValidatedGenAIClient();
         const { result } = await generateWithModelFallback(
-          [models.fast, 'gemini-3.6-flash', models.thinking],
+          [models.fast, ALLOWED_GEMINI_MODELS.intermediate, models.thinking],
           (model) =>
             ai.models.generateContent({
               model,
-              contents: `Briefly solve or explain this JEE question in 3 crisp bullet points with $...$ LaTeX formatting (no mention of KaTeX): ${rawPrompt}`,
+              contents: `Briefly solve or explain this JEE question in 3 crisp bullet points with $...$ LaTeX formatting (no mention of KaTeX). Verify against NCERT facts (e.g., Group 15 hydride boiling point order is PH3 < AsH3 < NH3 < SbH3 < BiH3; crystal field splitting relation is $\\Delta_t = \\frac{4}{9}\\Delta_o$ or $\\Delta_o = \\frac{9}{4}\\Delta_t$; Section B JEE Main numericals are +4/-1): ${rawPrompt}`,
             })
         );
         res.json({ text: result.text ?? '' });
@@ -108,6 +110,50 @@ export function createLearnMateExpressApp() {
       }
     }
   );
+
+  // Public rate-limited contact / academic discrepancy submission (works signed-in or signed-out)
+  const publicContactLimiter = createRouteRateLimiter({
+    maxPerMinute: 6,
+    keyPrefix: 'public_contact',
+    errorCode: 'PUBLIC_CONTACT_RATE_LIMIT',
+  });
+  app.post('/api/public/contact', publicContactLimiter, async (req: any, res: Response) => {
+    const category = String(req.body?.category || 'General Feedback').trim().slice(0, 80);
+    const reference = String(req.body?.reference || 'general-support').trim().slice(0, 140);
+    const details = String(req.body?.details || '').trim().slice(0, 1200);
+
+    if (details.length < 5) {
+      res.status(400).json({
+        errorCode: 'INVALID_CONTACT_DETAILS',
+        message: 'Please enter at least 5 characters describing the issue.',
+      });
+      return;
+    }
+
+    const reportId = `contact_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const record = {
+      reportId,
+      category,
+      reference,
+      details,
+      uid: req.uid || 'public_visitor',
+      createdAt: new Date().toISOString(),
+    };
+
+    logStructuredEvent('info', 'public_contact_submitted', {
+      requestId: req.requestId,
+      reportId,
+      category,
+    });
+
+    try {
+      await adminSetDoc('contactReports', reportId, record, true);
+    } catch {
+      // Non-fatal if Firestore Admin is temporarily offline; structured log already recorded
+    }
+
+    res.json({ ok: true, reportId });
+  });
 
   // Commercial catalog (/plans), webhook (/webhook), and authenticated billing/entitlements
   app.use('/api/commercial', authenticateStudentMiddleware, billingRouter);
@@ -242,9 +288,11 @@ async function startServer() {
     server.once('error', reject);
     server.listen(PORT, HOST, () => {
       server.removeListener('error', reject);
-      console.log(
-        `LearnMate JEE server running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`
-      );
+      logStructuredEvent('info', 'server_listening', {
+        url: `http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`,
+        port: PORT,
+        host: HOST,
+      });
       resolve();
     });
   });

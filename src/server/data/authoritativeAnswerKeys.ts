@@ -1,9 +1,12 @@
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
 import {
   CBT_MOCK_QUESTIONS,
   JEE_ADVANCED_PAPER_QUESTIONS,
   NEET_UG_PAPER_QUESTIONS,
   BITSAT_PAPER_QUESTIONS,
-} from '../../data/jeeInitialContent';
+} from './examQuestionBanks';
 import { CBTQuestion } from '../../utils/jeeEngine';
 
 export const AUTHORITATIVE_KEY_VERSION = 'v2027.1';
@@ -256,13 +259,13 @@ export const CURATED_PACK_KEYS: AuthoritativeKeyEntry[] = [
     subject: 'Physics',
     section: 'Section A',
     chapter: 'Thermodynamics & Kinetic Theory of Gases',
-    stem: 'An ideal Carnot engine operates between a source at $600\\text{ K}$ and a sink at $300\\text{ K}$. Its thermal efficiency is:',
-    options: ['$25\\%$', '$50\\%$', '$75\\%$', '$33.3\\%$'],
+    stem: 'One mole of an ideal monatomic gas ($\\gamma = 5/3$) expands isobarically when heat $Q$ is supplied. The percentage of supplied heat $Q$ converted into external work $W$ is:',
+    options: ['$25\\%$', '$40\\%$', '$60\\%$', '$50\\%$'],
     examType: 'JEE Main',
     examVersion: 'jee-main-2027-paper1',
     correctIndex: 1,
     explanation:
-      'Carnot efficiency $\\eta = 1 - \\frac{T_{\\text{sink}}}{T_{\\text{source}}} = 1 - \\frac{300}{600} = 0.5 = 50\\%$.',
+      'For isobaric heating of a monatomic ideal gas ($f = 3$), $C_p = \\frac{5}{2}R$ and $W = nR\\Delta T$, while $Q = nC_p\\Delta T = \\frac{5}{2}nR\\Delta T$. Hence $\\frac{W}{Q} = \\frac{2}{5} = 40\\%$.',
   },
   {
     id: 'pack-jm-2023-chem-1',
@@ -326,7 +329,7 @@ export const CURATED_PACK_KEYS: AuthoritativeKeyEntry[] = [
     examVersion: 'jee-main-2027-paper1',
     correctIndex: 3,
     explanation:
-      '$\\text{S}_\\text{N}1$ rate depends on carbocation stability ($3^\\circ > 2^\\circ > 1^\\circ > \\text{CH}_3^+$). $(\\text{CH}_3)_3\\text{CBr}$ forms the resonance/hyperconjugation-stabilised tertiary butyl carbocation.',
+      '$\\text{S}_\\text{N}1$ rate depends on carbocation stability ($3^\\circ > 2^\\circ > 1^\\circ > \\text{CH}_3^+$). $(\\text{CH}_3)_3\\text{CBr}$ forms the $9\\,\\alpha$-H hyperconjugation and $+I$-effect-stabilised tertiary butyl carbocation.',
   },
   {
     id: 'pack-jm-2021-phy-1',
@@ -440,7 +443,7 @@ export const CURATED_PACK_KEYS: AuthoritativeKeyEntry[] = [
     correctIndex: 0,
     correctIndices: [0, 2, 3],
     explanation:
-      'Every point $(x, y, 0)$ is equidistant from $+q$ and $-q$, so $V = 0$ everywhere on $z = 0$ (equipotential plane $\\implies W = 0$ between any two points on it). Horizontal components cancel and vertical components add in the $-\\hat{k}$ direction. Self-energy $-kq^2/(2a)$ depends on $a$, so D is false.',
+      'Every point $(x, y, 0)$ is equidistant from $+q$ and $-q$, so $V = 0$ everywhere on $z = 0$ (equipotential plane $\\implies W = 0$ between any two points on it). Horizontal components cancel and vertical components add in the $-\\hat{k}$ direction. Self-energy $-kq^2/(2a)$ depends on $a$, so B is false.',
   },
   {
     id: 'pack-ja-2025-chem-1',
@@ -578,6 +581,29 @@ for (const entry of CURATED_PACK_KEYS) {
   AUTHORITATIVE_ANSWER_KEY_MAP.set(entry.id, entry);
 }
 
+// Auto-load any locally ingested official NTA / JEE Advanced PYQ answer keys
+try {
+  const ingestedKeysPath = path.resolve(
+    process.cwd(),
+    'src',
+    'server',
+    'data',
+    'ingestedPyqKeys.json'
+  );
+  if (fs.existsSync(ingestedKeysPath)) {
+    const raw = JSON.parse(fs.readFileSync(ingestedKeysPath, 'utf-8'));
+    if (Array.isArray(raw)) {
+      for (const entry of raw) {
+        if (entry && typeof entry.id === 'string') {
+          AUTHORITATIVE_ANSWER_KEY_MAP.set(entry.id, entry);
+        }
+      }
+    }
+  }
+} catch {
+  // Ignore invalid or absent optional ingested keys file
+}
+
 export function resolveServerAnswerKey(questionId: string): AuthoritativeKeyEntry | null {
   return AUTHORITATIVE_ANSWER_KEY_MAP.get(questionId) || null;
 }
@@ -609,4 +635,100 @@ export function stripQuestionAnswerKeys<T extends Record<string, any>>(
     keyStripped: true,
     keyVersion: AUTHORITATIVE_KEY_VERSION,
   };
+}
+
+function getConvertedKeysSigningKey(): Buffer {
+  const rawSecret =
+    process.env.CBT_GRADING_SECRET ||
+    process.env.PAYMENT_WEBHOOK_SECRET ||
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+    process.env.GEMINI_API_KEY ||
+    'learnmate_jee_dev_converted_key_secret';
+  return crypto.createHash('sha256').update(rawSecret).digest();
+}
+
+export function signConvertedPaperKeys(questions: CBTQuestion[]): string {
+  const payload = questions.map((q) => ({
+    id: q.id,
+    subject: q.subject,
+    section: q.section,
+    examType: q.examType,
+    advancedFormat: q.advancedFormat,
+    correctIndex: q.correctIndex,
+    ...(Array.isArray(q.correctIndices) ? { correctIndices: q.correctIndices } : {}),
+    ...(typeof q.numericalAnswer === 'number' ? { numericalAnswer: q.numericalAnswer } : {}),
+    ...(typeof q.numericalTolerance === 'number'
+      ? { numericalTolerance: q.numericalTolerance }
+      : {}),
+    explanation: q.explanation || '',
+  }));
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getConvertedKeysSigningKey())
+    .update(payloadB64, 'utf8')
+    .digest('hex');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifySingleConvertedToken(token: string): Map<string, AuthoritativeKeyEntry> | null {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigHex] = parts;
+  if (!payloadB64 || !sigHex) return null;
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getConvertedKeysSigningKey())
+      .update(payloadB64, 'utf8')
+      .digest('hex');
+    const providedBuf = Buffer.from(sigHex, 'hex');
+    const expectedBuf = Buffer.from(expectedSig, 'hex');
+    if (
+      providedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(providedBuf, expectedBuf)
+    ) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!Array.isArray(parsed)) return null;
+    const map = new Map<string, AuthoritativeKeyEntry>();
+    for (const item of parsed) {
+      if (item && typeof item.id === 'string') {
+        map.set(item.id, {
+          id: item.id,
+          number: 0,
+          subject: item.subject || 'Physics',
+          section: item.section,
+          chapter: '',
+          stem: '',
+          options: [],
+          examType: item.examType,
+          advancedFormat: item.advancedFormat,
+          correctIndex: Number(item.correctIndex ?? 0),
+          correctIndices: item.correctIndices,
+          numericalAnswer: item.numericalAnswer,
+          numericalTolerance: item.numericalTolerance,
+          explanation: String(item.explanation || ''),
+        });
+      }
+    }
+    return map;
+  } catch {
+    return null;
+  }
+}
+
+export function verifyConvertedPaperKeys(token: string): Map<string, AuthoritativeKeyEntry> | null {
+  if (!token || typeof token !== 'string') return null;
+  const tokens = token.split(',').map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 0) return null;
+  const combined = new Map<string, AuthoritativeKeyEntry>();
+  for (const t of tokens) {
+    const partial = verifySingleConvertedToken(t);
+    if (!partial) return null;
+    for (const [k, v] of partial.entries()) {
+      combined.set(k, v);
+    }
+  }
+  return combined;
 }

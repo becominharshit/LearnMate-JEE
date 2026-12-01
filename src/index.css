@@ -132,10 +132,10 @@
 }
 
 .dark .paper-ruled {
-  background-color: #111827;
+  background-color: #131B2E;
   background-image:
-    linear-gradient(90deg, transparent 44px, rgba(37, 99, 235, 0.32) 44px, rgba(37, 99, 235, 0.32) 45px, transparent 45px),
-    repeating-linear-gradient(0deg, transparent, transparent 29px, rgba(255, 255, 255, 0.06) 29px, rgba(255, 255, 255, 0.06) 30px);
+    linear-gradient(90deg, transparent 44px, rgba(96, 165, 250, 0.34) 44px, rgba(96, 165, 250, 0.34) 45px, transparent 45px),
+    repeating-linear-gradient(0deg, transparent, transparent 29px, rgba(148, 163, 184, 0.14) 29px, rgba(148, 163, 184, 0.14) 30px);
   padding-left: 58px !important;
 }
 
@@ -148,11 +148,11 @@
 }
 
 .dark .paper-grid {
-  background-color: #111827;
+  background-color: #131B2E;
   background-size: 22px 22px;
   background-image:
-    linear-gradient(to right, rgba(255, 255, 255, 0.05) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+    linear-gradient(to right, rgba(148, 163, 184, 0.12) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.12) 1px, transparent 1px);
 }
 
 .paper-plain {
@@ -160,7 +160,7 @@
 }
 
 .dark .paper-plain {
-  background-color: #111827;
+  background-color: #131B2E;
 }
 
 /* Global Dark Mode Semantic Fallbacks */

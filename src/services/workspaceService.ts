@@ -484,6 +484,24 @@ export async function syncChunkedMaterialToFirestore(
   }
 }
 
+export async function deleteStudyMaterialFromFirestore(
+  uid: string,
+  materialId: string
+): Promise<void> {
+  if (!isFirebaseConfigured || !db || !uid || uid.startsWith('local_') || uid === 'demo_guest_student') {
+    return;
+  }
+  try {
+    const chunksSnap = await getDocs(collection(db, 'users', uid, 'materials', materialId, 'chunks'));
+    for (const chunkDoc of chunksSnap.docs) {
+      await deleteDoc(chunkDoc.ref);
+    }
+    await deleteDoc(doc(db, 'users', uid, 'materials', materialId));
+  } catch {
+    // non-blocking cloud delete
+  }
+}
+
 /**
  * Configures local Vite-bundled pdf.js worker (no external CDN dependency).
  */
@@ -532,9 +550,16 @@ export async function extractPdfTextAndMetadataWithPdfJs(
       const page = await pdf.getPage(i);
       const content = await page.getTextContent();
       const strings = (content.items as any[])
-        .map((item) => item.str || '')
-        .join(' ')
-        .replace(/\s+/g, ' ')
+        .map((item) => {
+          const str = String(item?.str || '');
+          return item?.hasEOL ? `${str}\n` : `${str} `;
+        })
+        .join('')
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\n\s*\n+/g, '\n')
+        .replace(/\s*\$\s*/g, (m) => (m.includes('\n') ? '\n$' : ' $ '))
+        .replace(/\$\s+([^$\n]{1,120}?)\s+\$/g, '$$$1$$')
+        .replace(/ +/g, ' ')
         .trim();
       if (strings.length >= 40) {
         pageTexts.push(`[Page ${i}] ${strings}`);
@@ -1221,14 +1246,26 @@ export async function syncRevisionStateToFirestore(
         : collectionKey === 'custom_formulas'
         ? 'formula'
         : 'flashcard';
+
+    // Trim oldest array items cleanly until serialized payload fits inside rule budget (< 4800 chars)
+    let trimmedItems = Array.isArray(items) ? [...items] : [];
+    let bodyJson = JSON.stringify(trimmedItems);
+    while (bodyJson.length > 4750 && trimmedItems.length > 1) {
+      trimmedItems = trimmedItems.slice(0, Math.max(1, Math.floor(trimmedItems.length * 0.8)));
+      bodyJson = JSON.stringify(trimmedItems);
+    }
+    if (bodyJson.length > 4800) {
+      bodyJson = JSON.stringify(trimmedItems.slice(0, 1).map((x) => ({ id: x?.id || 'trimmed' })));
+    }
+
     await setDoc(syncRef, {
       userId: uid,
       chapter: 'All Chapters',
       subject: 'Physics',
       cardType,
-      title: `Synced ${collectionKey} (${items.length})`,
-      body: JSON.stringify(items).slice(0, 4800),
-      trapOrTip: `Cloud synced (${items.length} items)`,
+      title: `Synced ${collectionKey} (${trimmedItems.length}/${items.length})`,
+      body: bodyJson,
+      trapOrTip: `Cloud synced (${trimmedItems.length} of ${items.length} items)`,
       createdAt: createdAtVal,
       updatedAt: serverTimestamp(),
     });
@@ -1402,10 +1439,18 @@ export async function gradeCbtAttemptOnServerApi(params: {
   attemptType?: 'official_mock' | 'custom_drill';
   responses: Record<string, any>;
   examMode: string;
+  convertedTestId?: string;
+  gradingToken?: string;
 }) {
   return apiFetchWithAuth<{
     summary: any;
     scaledScoreOutOf300: number;
+    estimatedPercentile?: number;
+    estimatedRankBand?: string;
+    subjectBreakdown?: Record<
+      string,
+      { score: number; maxMarks: number; correct: number; incorrect: number; skipped: number }
+    >;
     verifiedAtIso: string;
     examMode: string;
     keyVersion: string;
@@ -1416,6 +1461,8 @@ export async function gradeCbtAttemptOnServerApi(params: {
         correctIndices?: number[];
         numericalAnswer?: number;
         explanation: string;
+        userAnswerLabel?: string;
+        correctAnswerLabel?: string;
       }
     >;
   }>('/api/cbt/grade', params);
@@ -1436,15 +1483,22 @@ export async function convertOfflinePaperBatchApi(
   },
   signal?: AbortSignal
 ) {
+  const timeoutSig = AbortSignal.timeout(45_000);
+  const combinedSignal =
+    signal && typeof (AbortSignal as any).any === 'function'
+      ? (AbortSignal as any).any([signal, timeoutSig])
+      : signal || timeoutSig;
+
   return apiFetchWithAuth<{
     ok: boolean;
     pattern: ConvertedPaperPattern;
     questions: CBTQuestion[];
     summary: ConvertedTestSummary;
+    gradingToken?: string;
     modelUsed?: string;
     fallbackUsed?: boolean;
   }>('/api/cbt/convert-paper', params, 'POST', {
-    signal,
+    signal: combinedSignal,
   });
 }
 
@@ -1641,6 +1695,34 @@ export async function fetchLazyPyqPack(
     // ignore quota
   }
   return data;
+}
+
+export interface MistakeReteachPayload {
+  headline: string;
+  conceptSummary: string;
+  likelyTrap: string;
+  reteachSteps: string[];
+  recheckPrompt: string;
+  recheckChoices: string[];
+  correctChoiceIndex: number;
+  checkExplanation: string;
+  modelUsed?: string;
+}
+
+export async function requestMistakeReteachApi(input: {
+  subject: string;
+  chapter: string;
+  rootCause?: string;
+  stem: string;
+  userAnswer?: string;
+  correctAnswer?: string;
+  explanation?: string;
+}): Promise<{ ok: true; data: MistakeReteachPayload } | { ok: false; error: string }> {
+  const res = await apiFetchWithAuth<MistakeReteachPayload>('/api/ai/mistake-reteach', input);
+  if (res.ok) {
+    return { ok: true, data: res.data };
+  }
+  return { ok: false, error: res.error?.message || 'Unable to generate AI reteach diagnosis.' };
 }
 
 

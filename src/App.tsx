@@ -27,6 +27,7 @@ import { AdminCommercialConsoleModal } from './components/AdminCommercialConsole
 import { AdminQuestionBankModal } from './components/AdminQuestionBankModal';
 import { AppShellFrame } from './components/AppShellFrame';
 import { useLearnMateAppState } from './hooks/useLearnMateAppState';
+import { resendVerificationEmail, refreshEmailVerificationStatus } from './firebase';
 
 export function App() {
   const s = useLearnMateAppState();
@@ -84,6 +85,8 @@ export function App() {
         customQuestions={s.customCbtConfig?.questions}
         customDurationMinutes={s.customCbtConfig?.durationMinutes}
         customPaperTitle={s.customCbtConfig?.paperTitle}
+        convertedTestId={s.customCbtConfig?.convertedTestId}
+        gradingToken={s.customCbtConfig?.gradingToken}
         onSubmitMock={(summary, focusEvents, questions, responses) => {
           s.handleSubmitCBTMock(summary, focusEvents, questions, responses);
         }}
@@ -168,6 +171,29 @@ export function App() {
           s.startCBTMockSession(mode);
         }}
         toastMessage={s.toastMessage}
+        emailVerificationBanner={
+          !s.isDemoMode &&
+          !s.currentUser.uid.startsWith('local_') &&
+          s.currentUser.emailVerified === false &&
+          !s.verificationBannerDismissed
+            ? {
+                email: s.currentUser.email,
+                onResend: async () => {
+                  const res = await resendVerificationEmail();
+                  s.showToast(res.message);
+                },
+                onRefresh: async () => {
+                  const verified = await refreshEmailVerificationStatus();
+                  s.showToast(
+                    verified
+                      ? 'Email verified! Cloud Firestore sync unlocked.'
+                      : 'Still pending — click the verification link in your email inbox.'
+                  );
+                },
+                onDismiss: () => s.setVerificationBannerDismissed(true),
+              }
+            : null
+        }
         companionSlot={
           <DynamicCompanion
             activeChapterName={s.selectedMaterial?.chapter || 'Rotational Motion'}
@@ -253,6 +279,7 @@ export function App() {
             }}
             onOpenStudyTools={() => s.setStudyToolsOpen(true)}
             onOpenCustomTestGenerator={() => s.setCustomTestModalOpen(true)}
+            onStartTaskFocus={s.handleStartTaskFocus}
             sm2DueCount={s.sm2Cards.length}
             mistakesCount={s.mistakesNotebook.length}
           />
@@ -303,6 +330,8 @@ export function App() {
               s.setXp((x) => x + earned);
               s.showToast(reason || `+${earned} XP earned!`);
             }}
+            completedChapterIds={s.completedChapterIds}
+            onToggleCompletedChapter={s.handleToggleCompletedChapter}
           />
         )}
 
@@ -310,6 +339,14 @@ export function App() {
           <PracticeWorkspaceView
             onStartCBTMock={(mode = 'JEE Main', options) => {
               s.startCBTMockSession(mode, options);
+            }}
+            onLaunchPaperCBT={(paperTitle, examMode, questions) => {
+              s.launchCustomCBTSession({
+                paperTitle,
+                examMode,
+                questions,
+                durationMinutes: questions.length >= 50 ? 180 : Math.max(30, questions.length * 3),
+              });
             }}
             onOpenCustomTestModal={() => s.setCustomTestModalOpen(true)}
             onOpenConvertOfflineModal={() => s.setOfflinePaperModalOpen(true)}
@@ -393,6 +430,11 @@ export function App() {
             mistakesCount={s.mistakesNotebook.length}
             mistakesNotebook={s.mistakesNotebook}
             sm2CardsCount={s.sm2Cards.length}
+            completedChapterIds={s.completedChapterIds}
+            xp={s.xp}
+            level={s.level}
+            streakDays={s.streakDays}
+            mockHistory={s.mockHistory}
           />
         )}
       </AppShellFrame>
@@ -445,6 +487,7 @@ export function App() {
         isOpen={s.focusTimerOpen}
         secondsLeft={s.focusSecondsLeft}
         running={s.focusRunning}
+        taskTitle={s.focusTaskTitle}
         onToggleRun={() => s.setFocusRunning((r) => !r)}
         onReset={() => {
           s.setFocusRunning(false);
@@ -541,6 +584,7 @@ export function App() {
         paymentsConfigured={s.paymentsConfigured}
         billingError={s.billingError}
         billingCycle={s.billingCycle}
+        isSignedIn={Boolean(s.currentUser)}
         onChangeBillingCycle={s.setBillingCycle}
         onStartCheckout={s.handleStartCheckout}
         onClose={() => s.setProModalOpen(false)}

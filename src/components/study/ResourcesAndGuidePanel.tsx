@@ -62,7 +62,7 @@ const SUBJECT_QUICK_SHEETS: Record<
       title: 'Coordination & d-f Block',
       formulas: [
         '$\\mu_{\\text{spin}} = \\sqrt{n(n+2)}\\text{ BM}$',
-        '$\\Delta_o = \\frac{4}{9}\\Delta_t\\text{ (inversion: }\\Delta_t = \\frac{4}{9}\\Delta_o)$',
+        '$\\Delta_t = \\frac{4}{9}\\Delta_o\\text{ (i.e., }\\Delta_o = \\frac{9}{4}\\Delta_t\\text{)}$',
         'CFSE (Octahedral) $= (-0.4 n_{t_{2g}} + 0.6 n_{e_g})\\Delta_o$',
       ],
     },

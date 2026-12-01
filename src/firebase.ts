@@ -7,6 +7,7 @@ import {
   getRedirectResult,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
+  sendEmailVerification,
   sendPasswordResetEmail,
   updateProfile,
   onAuthStateChanged,
@@ -209,9 +210,19 @@ export const initAuth = (
   const notify = (user: User | null) => {
     const activeUser = user || fallbackUser;
     if (activeUser) {
+      try {
+        localStorage.setItem('learnmate_last_session_hint', '1');
+      } catch {
+        // ignore
+      }
       if (onAuthSuccess) onAuthSuccess(activeUser, cachedAccessToken);
     } else if (!isSigningIn) {
       cachedAccessToken = null;
+      try {
+        localStorage.removeItem('learnmate_last_session_hint');
+      } catch {
+        // ignore
+      }
       if (onAuthFailure) onAuthFailure();
     }
   };
@@ -450,18 +461,46 @@ export const emailSignUp = async (
   email: string,
   password: string
 ): Promise<User> => {
+  const trimmedName = name.trim();
   if (!isFirebaseConfigured) {
     if (import.meta.env.PROD) {
       throw new Error('Firebase Authentication is not configured in production.');
     }
-    return createLocalAccountSession(name, email);
+    return createLocalAccountSession(trimmedName, email);
   }
   try {
     const cred = await createUserWithEmailAndPassword(auth, email, password);
-    if (name.trim()) {
-      await updateProfile(cred.user, { displayName: name.trim() });
+    if (trimmedName) {
+      await updateProfile(cred.user, { displayName: trimmedName });
+      try {
+        localStorage.setItem(
+          `learnmate_profile_${cred.user.uid}`,
+          JSON.stringify({
+            displayName: trimmedName.slice(0, 95),
+            email: cred.user.email || email.trim(),
+          })
+        );
+      } catch {
+        // ignore storage failure
+      }
     }
-    return cred.user;
+    try {
+      await sendEmailVerification(cred.user);
+    } catch {
+      // verification send is best-effort during signup; banner provides resend button
+    }
+    try {
+      await cred.user.reload();
+    } catch {
+      // ignore reload failure
+    }
+    try {
+      localStorage.setItem('learnmate_last_session_hint', '1');
+    } catch {
+      // ignore
+    }
+    authListeners.forEach((fn) => fn(auth.currentUser || cred.user));
+    return auth.currentUser || cred.user;
   } catch (err: any) {
     const code = err?.code || '';
     if (
@@ -470,9 +509,52 @@ export const emailSignUp = async (
         code === 'auth/configuration-not-found' ||
         code === 'auth/admin-restricted-operation')
     ) {
-      return createLocalAccountSession(name, email);
+      return createLocalAccountSession(trimmedName, email);
     }
     throw new Error(formatFirebaseAuthError(err));
+  }
+};
+
+export const resendVerificationEmail = async (): Promise<{ sent: boolean; message: string }> => {
+  if (!isFirebaseConfigured || !auth?.currentUser) {
+    return { sent: false, message: 'Sign in with a Firebase account to verify your email.' };
+  }
+  try {
+    await sendEmailVerification(auth.currentUser);
+    return {
+      sent: true,
+      message: `Verification email sent to ${auth.currentUser.email || 'your inbox'}.`,
+    };
+  } catch (err: any) {
+    return {
+      sent: false,
+      message:
+        err?.code === 'auth/too-many-requests'
+          ? 'Verification email was sent recently. Please check spam or wait a few minutes.'
+          : 'Unable to send verification email right now. Please try again shortly.',
+    };
+  }
+};
+
+export const refreshEmailVerificationStatus = async (): Promise<boolean> => {
+  if (!isFirebaseConfigured || !auth?.currentUser) return false;
+  try {
+    await auth.currentUser.reload();
+    authListeners.forEach((fn) => fn(auth.currentUser));
+    return Boolean(auth.currentUser.emailVerified);
+  } catch {
+    return Boolean(auth.currentUser.emailVerified);
+  }
+};
+
+export const updateFirebaseDisplayName = async (displayName: string): Promise<void> => {
+  if (!isFirebaseConfigured || !auth?.currentUser) return;
+  const trimmed = displayName.trim().slice(0, 95);
+  if (!trimmed || auth.currentUser.displayName === trimmed) return;
+  try {
+    await updateProfile(auth.currentUser, { displayName: trimmed });
+  } catch {
+    // Non-blocking fallback
   }
 };
 
@@ -485,6 +567,11 @@ export const emailSignIn = async (email: string, password: string): Promise<User
   }
   try {
     const cred = await signInWithEmailAndPassword(auth, email, password);
+    try {
+      localStorage.setItem('learnmate_last_session_hint', '1');
+    } catch {
+      // ignore
+    }
     return cred.user;
   } catch (err: any) {
     const code = err?.code || '';
@@ -517,6 +604,7 @@ export function purgeUserLocalStorage(uid?: string) {
       keysToRemove.push(key);
     }
   }
+  keysToRemove.push('learnmate_last_session_hint');
   for (const key of keysToRemove) {
     window.localStorage.removeItem(key);
   }

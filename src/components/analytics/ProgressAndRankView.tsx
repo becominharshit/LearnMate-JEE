@@ -12,6 +12,23 @@ interface ProgressAndRankViewProps {
   mistakesNotebook?: MistakeNotebookEntry[];
   sm2CardsCount?: number;
   completedChapterIds?: string[];
+  xp?: number;
+  level?: number;
+  streakDays?: number;
+  mockHistory?: {
+    attemptId: string;
+    mockTitle: string;
+    examType: string;
+    score: number;
+    maxMarks: number;
+    accuracy: number;
+    correctCount: number;
+    incorrectCount: number;
+    skippedCount: number;
+    estimatedPercentile?: number;
+    subjectBreakdown?: Record<string, { score: number; maxMarks: number; correct: number; incorrect: number }>;
+    createdAtIso: string;
+  }[];
   onStartCBTMock: (mode?: ExamTrack) => void;
   onOpenCustomTestGenerator?: () => void;
   onPracticeWeakTopic: (topic: string) => void;
@@ -24,6 +41,10 @@ export const ProgressAndRankView: React.FC<ProgressAndRankViewProps> = ({
   mistakesNotebook = [],
   sm2CardsCount = 0,
   completedChapterIds = [],
+  xp = 0,
+  level = 1,
+  streakDays = 0,
+  mockHistory = [],
   onStartCBTMock,
   onOpenCustomTestGenerator,
   onPracticeWeakTopic,
@@ -39,6 +60,38 @@ export const ProgressAndRankView: React.FC<ProgressAndRankViewProps> = ({
       ),
     [heatmapSubject]
   );
+
+  const subjectAnalytics = useMemo(() => {
+    return (['Physics', 'Chemistry', 'Mathematics'] as const).map((subj) => {
+      const subjSyllabus = JEE_SYLLABUS_DATA.filter((c) => c.subject === subj);
+      const completedInSubj = subjSyllabus.filter((c) => completedChapterIds.includes(c.id)).length;
+      const mistakesInSubj = mistakesNotebook.filter((m) => m.question.subject === subj);
+      const unresolvedMistakes = mistakesInSubj.filter((m) => !m.recheckPassed);
+      const topWeakChapter = unresolvedMistakes[0]?.question.chapter || subjSyllabus.find((c) => !completedChapterIds.includes(c.id))?.chapter || subjSyllabus[0]?.chapter || subj;
+      let mockCorrect = 0;
+      let mockWrong = 0;
+      mockHistory.forEach((h) => {
+        const sb = h.subjectBreakdown?.[subj];
+        if (sb) {
+          mockCorrect += sb.correct;
+          mockWrong += sb.incorrect;
+        }
+      });
+      const mockAcc =
+        mockCorrect + mockWrong > 0
+          ? Math.round((mockCorrect / (mockCorrect + mockWrong)) * 100)
+          : null;
+      return {
+        subject: subj,
+        completedInSubj,
+        totalInSubj: subjSyllabus.length,
+        mistakeCount: mistakesInSubj.length,
+        unresolvedCount: unresolvedMistakes.length,
+        mockAcc,
+        topWeakChapter,
+      };
+    });
+  }, [completedChapterIds, mistakesNotebook, mockHistory]);
 
   const masteryStats = useMemo(() => {
     const totalChapters = Math.max(1, JEE_SYLLABUS_DATA.length);
@@ -98,6 +151,111 @@ export const ProgressAndRankView: React.FC<ProgressAndRankViewProps> = ({
             75-Q CBT Mock
           </button>
         </div>
+      </div>
+
+      {/* Gamification, XP, Streak & Mock Readiness Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div className="p-4 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08]">
+          <div className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">XP &amp; Level</div>
+          <div className="text-xl font-bold tabular-nums text-[#0F172A] dark:text-[#F8FAFC] mt-1">
+            Level {level} · {xp} XP
+          </div>
+        </div>
+        <div className="p-4 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08]">
+          <div className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">Study Streak</div>
+          <div className="text-xl font-bold tabular-nums text-[#00A86B] mt-1">
+            {streakDays} day{streakDays === 1 ? '' : 's'}
+          </div>
+        </div>
+        <div className="p-4 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08]">
+          <div className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">Latest Mock Score</div>
+          <div className="text-xl font-bold tabular-nums text-[#2563EB] dark:text-[#60A5FA] mt-1">
+            {lastMockScore !== null ? `${lastMockScore} / 300` : 'No Mocks Yet'}
+          </div>
+        </div>
+        <div className="p-4 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08]">
+          <div className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">Mocks Completed</div>
+          <div className="text-xl font-bold tabular-nums text-[#0F172A] dark:text-[#F8FAFC] mt-1">
+            {mockHistory.length} Attempt{mockHistory.length === 1 ? '' : 's'}
+          </div>
+        </div>
+      </div>
+
+      {/* Subject Analytics + Target Drill Buttons */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {subjectAnalytics.map((sa) => (
+          <div
+            key={sa.subject}
+            className="p-5 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]">{sa.subject}</h3>
+              <span className="text-xs font-semibold tabular-nums text-[#2563EB] dark:text-[#60A5FA]">
+                {sa.completedInSubj}/{sa.totalInSubj} Chapters
+              </span>
+            </div>
+            <div className="text-xs text-[#475569] dark:text-[#94A3B8] space-y-1 tabular-nums">
+              <div>
+                Mock Accuracy: <strong className="text-[#0F172A] dark:text-[#F8FAFC]">{sa.mockAcc !== null ? `${sa.mockAcc}%` : '—'}</strong>
+              </div>
+              <div>
+                Open Mistakes: <strong className="text-rose-600 dark:text-rose-400">{sa.unresolvedCount}</strong> ({sa.mistakeCount} total)
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onPracticeWeakTopic(sa.topWeakChapter)}
+              className="w-full py-2 rounded-lg bg-[#F8FAFF] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] hover:bg-[#EEF2FF] dark:hover:bg-[#283548] text-xs font-semibold text-[#2563EB] dark:text-[#60A5FA] cursor-pointer truncate px-3"
+            >
+              Drill {sa.topWeakChapter} →
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {/* Persisted CBT Mock History */}
+      <div className="p-6 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-semibold tracking-[-0.02em] text-[#0F172A] dark:text-[#F8FAFC]">
+            Mock History ({mockHistory.length})
+          </h2>
+        </div>
+        {mockHistory.length === 0 ? (
+          <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+            Submit a JEE Main, JEE Advanced, NEET UG, or BITSAT CBT mock to record score trend, accuracy, and percentile history.
+          </p>
+        ) : (
+          <div className="divide-y divide-[#E2E8F0] dark:divide-white/[0.08]">
+            {mockHistory.slice(0, 12).map((entry) => (
+              <div
+                key={entry.attemptId}
+                className="py-3 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3 text-xs"
+              >
+                <div>
+                  <div className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                    {entry.mockTitle}
+                  </div>
+                  <div className="text-[11px] text-[#475569] dark:text-[#94A3B8] tabular-nums">
+                    {entry.examType} · {new Date(entry.createdAtIso).toLocaleDateString()} · +{entry.correctCount} / −{entry.incorrectCount} / {entry.skippedCount} skipped
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 tabular-nums font-semibold">
+                  <span className="px-2.5 py-1 rounded-md bg-blue-500/10 text-[#2563EB] dark:text-[#60A5FA]">
+                    {entry.score} / {entry.maxMarks}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-md bg-emerald-500/10 text-[#00A86B] dark:text-emerald-400">
+                    {entry.accuracy}% Acc
+                  </span>
+                  {typeof entry.estimatedPercentile === 'number' && (
+                    <span className="px-2.5 py-1 rounded-md bg-[#F1F5F9] dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC]">
+                      {entry.estimatedPercentile}%ile
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="p-6 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] grid grid-cols-1 lg:grid-cols-12 gap-6">

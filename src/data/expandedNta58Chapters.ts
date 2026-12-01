@@ -566,7 +566,7 @@ const RAW_58_CHAPTERS: Array<Omit<OfficialNtaChapterEntry, 'microShards'>> = [
     syllabusScope: 'Main+Advanced',
     keyFormulasLatex: [
       'Z_{\\text{eff}} = Z - \\sigma',
-      '\\chi_P - \\chi_M = 0.208\\sqrt{\\Delta_{A-B}}',
+      '|\\chi_A - \\chi_B|_P = 0.208\\sqrt{\\Delta_{A-B}},\\; \\chi_P \\approx \\frac{\\chi_M}{2.8}',
     ],
   },
   {
@@ -668,8 +668,8 @@ const RAW_58_CHAPTERS: Array<Omit<OfficialNtaChapterEntry, 'microShards'>> = [
     expectedQs: '2 Qs',
     syllabusScope: 'Main+Advanced',
     keyFormulasLatex: [
-      '\\text{Markovnikov & Kharasch Peroxide Effect (HBr)}',
-      '\\text{Birch Reduction & Friedel-Crafts Acylation}',
+      '\\text{Markovnikov \\& Kharasch Peroxide Effect (HBr)}',
+      '\\text{Birch Reduction \\& Friedel-Crafts Acylation}',
     ],
   },
   {
@@ -701,8 +701,8 @@ const RAW_58_CHAPTERS: Array<Omit<OfficialNtaChapterEntry, 'microShards'>> = [
     expectedQs: '2–3 Qs',
     syllabusScope: 'Main+Advanced',
     keyFormulasLatex: [
-      '\\text{Aldol Condensation, Cannizzaro & Reimer-Tiemann Reactions}',
-      '\\text{Tollens, Fehling & Haloform (Iodoform) Tests}',
+      '\\text{Aldol Condensation, Cannizzaro \\& Reimer-Tiemann Reactions}',
+      '\\text{Tollens, Fehling \\& Haloform (Iodoform) Tests}',
     ],
   },
   {
@@ -772,7 +772,7 @@ const RAW_58_CHAPTERS: Array<Omit<OfficialNtaChapterEntry, 'microShards'>> = [
     expectedQs: '1–2 Qs',
     syllabusScope: 'Main+Advanced',
     keyFormulasLatex: [
-      '\\text{Reflexive & Symmetric Relations} = 2^{\\frac{n(n-1)}{2}}',
+      '\\text{Reflexive \\& Symmetric Relations} = 2^{\\frac{n(n-1)}{2}}',
       '\\text{Onto Functions }(m\\to n) = \\sum_{k=0}^{n}(-1)^k\\binom{n}{k}(n-k)^m',
     ],
   },

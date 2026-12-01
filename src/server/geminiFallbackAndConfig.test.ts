@@ -12,6 +12,7 @@ import {
 import { resolveServerAnswerKey } from './data/authoritativeAnswerKeys';
 import { OFFICIAL_PAPERS_LIST } from '../data/jeeInitialContent';
 import { getApiBaseUrl, getWsBaseUrl, apiUrl, wsUrl } from '../config/apiConfig';
+import { extractWsAuthToken, resolveLiveVoicePersonaConfig } from './ws/voiceLiveServer';
 
 test('generateWithModelFallback cascades gemini-3.8-flash -> gemini-3.6-flash -> gemini-3.5-flash-lite on 404 and 429', async () => {
   const attempts: string[] = [];
@@ -106,4 +107,50 @@ test('Expanded 2020–2026 PYQ corpus has 20+ shift papers and every pack questi
       assert.ok(serverKey !== null, `Missing server authoritative key for ${q.id} in ${filename}`);
     }
   }
+});
+
+test('Lyria 3.5 music routing and Live Voice WS persona/auth helpers behave securely', () => {
+  assert.equal(ALLOWED_GEMINI_MODELS.musicClip, 'lyria-3.5');
+  assert.equal(ALLOWED_GEMINI_MODELS.musicPro, 'lyria-3.5');
+
+  const prevMusic = process.env.GEMINI_MODEL_MUSIC;
+  try {
+    process.env.GEMINI_MODEL_MUSIC = 'gemini-2.0-flash';
+    const blockedCfg = getModelRoutingConfig();
+    assert.equal(blockedCfg.music, 'lyria-3.5');
+    delete process.env.GEMINI_MODEL_MUSIC;
+    assert.equal(getModelRoutingConfig().music, 'lyria-3.5');
+  } finally {
+    if (prevMusic === undefined) delete process.env.GEMINI_MODEL_MUSIC;
+    else process.env.GEMINI_MODEL_MUSIC = prevMusic;
+  }
+
+  const personas: Array<{ id: string; voice: string }> = [
+    { id: 'hinglish_faculty', voice: 'Zephyr' },
+    { id: 'indian_english', voice: 'Charon' },
+    { id: 'pure_hindi', voice: 'Aoede' },
+    { id: 'pure_english', voice: 'Puck' },
+  ];
+  for (const p of personas) {
+    const resolved = resolveLiveVoicePersonaConfig(p.id);
+    assert.equal(resolved.voiceName, p.voice);
+    assert.ok(resolved.systemInstruction.length > 40);
+  }
+
+  assert.equal(
+    extractWsAuthToken({
+      url: '/api/live?token=leaked-query-jwt',
+      headers: {
+        'sec-websocket-protocol': 'learnmate-live-v1, learnmate-auth.leaked-proto-jwt',
+      },
+    } as any),
+    ''
+  );
+  assert.equal(
+    extractWsAuthToken({
+      url: '/api/live',
+      headers: { authorization: 'Bearer test-token' },
+    } as any),
+    'Bearer test-token'
+  );
 });

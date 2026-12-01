@@ -18,6 +18,7 @@ import {
 import { signInWithGoogle, emailSignIn, emailSignUp, resetPassword } from '../firebase';
 import { apiFetch } from '../config/apiConfig';
 import { BrandLogo } from './BrandLogo';
+import { MathRichText } from './MathRichText';
 import {
   getDaysToJeeMain2027Session1,
   GLOBAL_PPP_PRICING,
@@ -270,9 +271,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onOpenAuth, onOpenLega
 
         {/* Workflow */}
         <section id="how-it-works" className="max-w-[1280px] mx-auto px-4 sm:px-6 py-12 border-t border-[#E2E8F0] dark:border-white/[0.08]">
-          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] mb-4">
+          <h2 className="text-[11px] font-semibold uppercase tracking-wider text-[#475569] dark:text-[#94A3B8] mb-4">
             JEE Main &amp; Advanced Workflow
-          </p>
+          </h2>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="p-6 rounded-xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] space-y-2">
               <h3 className="font-display font-semibold text-base">
@@ -314,6 +315,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onOpenAuth, onOpenLega
             </div>
             <form onSubmit={handleTryQuestion} className="w-full md:w-auto flex-1 max-w-xl flex gap-2">
               <input
+                id="landing-try-question-input"
+                name="quickQuestion"
+                aria-label="Ask a JEE concept question"
                 type="text"
                 value={quickQuestion}
                 onChange={(e) => setQuickQuestion(e.target.value)}
@@ -330,8 +334,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onOpenAuth, onOpenLega
             </form>
           </div>
           {quickAnswer && (
-            <div className="mt-3 p-4 rounded-xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] text-sm text-[#475569] dark:text-[#94A3B8] whitespace-pre-wrap">
-              {quickAnswer}
+            <div className="mt-3 p-4 rounded-xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] text-sm text-[#0F172A] dark:text-[#F8FAFC] leading-relaxed">
+              <MathRichText content={quickAnswer} />
             </div>
           )}
         </section>

@@ -11,6 +11,7 @@ import {
 } from '../coreStudyEngine';
 import { retrieveTopKChunksForStudentPersistent } from '../../services/ingestionJobsService';
 import { escapeXmlText, sanitizeSvgMarkup } from '../../utils/svgSanitizer';
+import { normalizeRasterImageMime } from '../../utils/rasterUploadGuard';
 
 export const aiTutorRouter = Router();
 
@@ -186,11 +187,20 @@ aiTutorRouter.post('/tutor', async (req: AuthenticatedRequest, res: Response) =>
 
     const parts: any[] = [];
     if (typeof imageBase64 === 'string' && imageBase64.trim()) {
+      const safeRasterMime = normalizeRasterImageMime(String(imageMimeType || 'image/png'));
+      if (!safeRasterMime) {
+        res.status(400).json({
+          errorCode: 'UNSUPPORTED_IMAGE_MIME',
+          message: 'Only PNG, JPG, or WEBP images are supported.',
+          requestId: req.requestId,
+        });
+        return;
+      }
       const cleanedB64 = imageBase64.replace(/^data:image\/[a-zA-Z+]+;base64,/, '').trim();
       if (cleanedB64.length > 0 && cleanedB64.length <= 12_000_000) {
         parts.push({
           inlineData: {
-            mimeType: imageMimeType,
+            mimeType: safeRasterMime,
             data: cleanedB64,
           },
         });
@@ -454,11 +464,22 @@ aiTutorRouter.post('/analyze', async (req: AuthenticatedRequest, res: Response) 
 
     const parts: any[] = [];
     if (typeof mediaBase64 === 'string' && mediaBase64.trim() && mimeType) {
+      const rawMime = String(mimeType).trim().toLowerCase();
+      const safeMime =
+        rawMime === 'application/pdf' ? 'application/pdf' : normalizeRasterImageMime(rawMime);
+      if (!safeMime) {
+        res.status(400).json({
+          errorCode: 'UNSUPPORTED_MEDIA_MIME',
+          message: 'Only PDF, PNG, JPG, or WEBP media uploads are supported.',
+          requestId: req.requestId,
+        });
+        return;
+      }
       const cleanedB64 = mediaBase64.replace(/^data:[^;]+;base64,/, '').trim();
       parts.push({
         inlineData: {
           data: cleanedB64,
-          mimeType: String(mimeType),
+          mimeType: safeMime,
         },
       });
     }
@@ -644,8 +665,17 @@ aiTutorRouter.post('/image-edit', async (req: AuthenticatedRequest, res: Respons
     const ai = getValidatedGenAIClient();
     const parts: any[] = [];
     if (typeof imageBase64 === 'string' && imageBase64.trim()) {
+      const safeMime = normalizeRasterImageMime(String(mimeType || 'image/png'));
+      if (!safeMime) {
+        res.status(400).json({
+          errorCode: 'UNSUPPORTED_IMAGE_MIME',
+          message: 'Only PNG, JPG, or WEBP images are supported for editing.',
+          requestId: req.requestId,
+        });
+        return;
+      }
       const cleaned = imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
-      parts.push({ inlineData: { data: cleaned, mimeType } });
+      parts.push({ inlineData: { data: cleaned, mimeType: safeMime } });
     }
     parts.push({ text: prompt });
 
@@ -769,9 +799,10 @@ export function buildAnimatedLessonPromptRequest(params: {
 
   const parts: any[] = [];
   if (cleanedImg) {
+    const safeMime = normalizeRasterImageMime(String(params.imageMimeType || 'image/png')) || 'image/png';
     parts.push({
       inlineData: {
-        mimeType: String(params.imageMimeType || 'image/png'),
+        mimeType: safeMime,
         data: cleanedImg,
       },
     });
@@ -830,24 +861,33 @@ export function synthesizeAnimatedLessonSvg(plan: AnimatedConceptLessonPlan): st
     .map((kf, idx) => {
       const x = 32 + idx * 158;
       const delaySec = idx * 2.4;
-      const cleanTitle = normalizeSvgMathLabels(String(kf.title || '')).slice(0, 20);
-      const cleanFormula = normalizeSvgMathLabels(String(kf.formula || '')).slice(0, 21);
-      const cleanCue = normalizeSvgMathLabels(String(kf.visualCue || '')).slice(0, 22);
+      const cleanTitle = normalizeSvgMathLabels(String(kf.title || '')).slice(0, 19);
+      const cleanFormula = normalizeSvgMathLabels(String(kf.formula || '')).slice(0, 20);
+      const rawCue = normalizeSvgMathLabels(String(kf.visualCue || ''));
+      const cueLine1 = rawCue.slice(0, 21);
+      const cueLine2 = rawCue.length > 21 ? rawCue.slice(21, 41) : '';
       return `
-        <g transform="translate(${x}, 276)">
+        <g transform="translate(${x}, 276)" clip-path="url(#stage-card-clip)">
           <rect x="0" y="0" width="144" height="104" rx="10" fill="#111827" stroke="#334155" stroke-width="1.5">
             <animate attributeName="stroke" values="#334155;#2563EB;#00A86B;#334155" keyTimes="0;0.25;0.65;1" dur="9.6s" begin="${delaySec}s" repeatCount="indefinite" />
           </rect>
-          <text x="10" y="20" font-size="11" font-weight="700" fill="#60A5FA">t = ${Math.round(Number(kf.timeSec) || idx * 4)}s</text>
-          <text x="10" y="39" font-size="11" font-weight="700" fill="#F8FAFC">${escapeXmlText(cleanTitle)}</text>
-          <text x="10" y="61" font-size="11" font-weight="600" fill="#34D399">${escapeXmlText(cleanFormula)}</text>
-          <text x="10" y="83" font-size="10" fill="#94A3B8">${escapeXmlText(cleanCue)}</text>
+          <text x="10" y="19" font-size="11" font-weight="700" fill="#60A5FA">t = ${Math.round(Number(kf.timeSec) || idx * 4)}s</text>
+          <text x="10" y="37" font-size="11" font-weight="700" fill="#F8FAFC">${escapeXmlText(cleanTitle)}</text>
+          <text x="10" y="57" font-size="11" font-weight="600" fill="#34D399">${escapeXmlText(cleanFormula)}</text>
+          <text x="10" y="76" font-size="10" fill="#94A3B8">
+            <tspan x="10" dy="0">${escapeXmlText(cueLine1)}</tspan>${
+              cueLine2 ? `<tspan x="10" dy="13">${escapeXmlText(cueLine2)}</tspan>` : ''
+            }
+          </text>
         </g>`;
     })
     .join('');
 
   const rawSvg = `<svg viewBox="0 0 680 420" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg" font-family="Inter, sans-serif">
     <defs>
+      <clipPath id="stage-card-clip">
+        <rect x="0" y="0" width="144" height="104" rx="10" />
+      </clipPath>
       <linearGradient id="anim-bg" x1="0" y1="0" x2="680" y2="420" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#070B14" />
         <stop offset="100%" stop-color="#0F172A" />
@@ -1095,7 +1135,7 @@ aiTutorRouter.post('/tts', async (req: AuthenticatedRequest, res: Response) => {
   }
 });
 
-// 10. Focus Music Generation with Lyria 3
+// 10. Focus Music Generation with Lyria 3.5 (Interactions API)
 aiTutorRouter.post('/music', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const {
@@ -1103,29 +1143,31 @@ aiTutorRouter.post('/music', async (req: AuthenticatedRequest, res: Response) =>
       durationType = 'clip',
     } = req.body || {};
     const ai = getValidatedGenAIClient();
-    const modelName = durationType === 'full' ? 'lyria-3-pro-preview' : 'lyria-3-clip-preview';
+    const modelName = getModelRoutingConfig().music;
+    const cleanPrompt = String(prompt).slice(0, 500).trim() ||
+      'Calm ambient lo-fi study instrumental for deep JEE problem solving';
+    const fullPrompt =
+      durationType === 'full'
+        ? `Compose a cohesive ~2-minute ambient instrumental study soundtrack (no vocals): ${cleanPrompt}`
+        : `Compose a seamless 30-second ambient instrumental study loop (no vocals): ${cleanPrompt}`;
 
-    const responseStream = await ai.models.generateContentStream({
-      model: modelName,
-      contents: String(prompt).slice(0, 500),
+    const interaction = await ai.interactions.create({
+      model: modelName as any,
+      input: fullPrompt,
     });
 
-    let audioBase64 = '';
-    let mimeType = 'audio/wav';
-    let description = '';
+    let audioBase64 = interaction.output_audio?.data || '';
+    let mimeType = interaction.output_audio?.mime_type || 'audio/wav';
+    const description = interaction.output_text || '';
 
-    for await (const chunk of responseStream) {
-      const parts = chunk.candidates?.[0]?.content?.parts;
-      if (!parts) continue;
-      for (const part of parts) {
-        if (part.inlineData?.data) {
-          if (!audioBase64 && part.inlineData.mimeType) {
-            mimeType = part.inlineData.mimeType;
+    if (!audioBase64 && Array.isArray((interaction as any).outputs)) {
+      for (const item of (interaction as any).outputs) {
+        if (item?.type === 'audio' && typeof item?.data === 'string' && item.data.length > 0) {
+          audioBase64 = item.data;
+          if (item.mime_type) {
+            mimeType = String(item.mime_type);
           }
-          audioBase64 += part.inlineData.data;
-        }
-        if (part.text && !description) {
-          description = part.text;
+          break;
         }
       }
     }
@@ -1133,7 +1175,7 @@ aiTutorRouter.post('/music', async (req: AuthenticatedRequest, res: Response) =>
     if (!audioBase64) {
       res.status(503).json({
         errorCode: 'MUSIC_EMPTY_AUDIO',
-        message: 'No audio generated from Lyria model.',
+        message: 'Focus track generation returned no audio. Try the built-in offline Focus Soundscapes or retry in a moment.',
         retryAfterSeconds: 5,
         requestId: req.requestId,
       });
@@ -1147,5 +1189,104 @@ aiTutorRouter.post('/music', async (req: AuthenticatedRequest, res: Response) =>
     });
   } catch (error: any) {
     sendStructuredUpstreamError(res, error, '/api/ai/music', req.requestId);
+  }
+});
+
+aiTutorRouter.post('/mistake-reteach', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const {
+      subject = 'Physics',
+      chapter = 'General',
+      rootCause = 'Conceptual Gap',
+      stem = '',
+      userAnswer = '',
+      correctAnswer = '',
+      explanation = '',
+    } = req.body || {};
+
+    if (!String(stem).trim()) {
+      res.status(400).json({ error: 'Question stem is required for misconception diagnosis.' });
+      return;
+    }
+
+    const models = getModelRoutingConfig();
+    const ai = getValidatedGenAIClient();
+    const prompt = [
+      'You are an IIT-JEE diagnostic tutor analyzing a student mistake.',
+      `Subject: ${String(subject).slice(0, 40)} | Chapter: ${String(chapter).slice(0, 80)}`,
+      `Root Cause Tag: ${String(rootCause).slice(0, 60)}`,
+      `Question: ${String(stem).slice(0, 1200)}`,
+      `Student Answer: ${String(userAnswer || 'Skipped').slice(0, 200)} | Correct Answer: ${String(correctAnswer || 'See solution').slice(0, 200)}`,
+      explanation ? `Reference Solution: ${String(explanation).slice(0, 600)}` : '',
+      'Generate a crisp, JEE-accurate remediation card using LaTeX ($...$) for all math/chemical formulas.',
+      'Return valid JSON with: headline, conceptSummary, likelyTrap, reteachSteps (array of 2-4 concise steps), recheckPrompt (a fresh conceptual check question testing the exact misconception), recheckChoices (4 choices), correctChoiceIndex (0-3), checkExplanation.',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const { result: response, modelUsed } = await generateWithModelFallback(
+      [models.fast, ALLOWED_GEMINI_MODELS.intermediate, models.thinking],
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                headline: { type: Type.STRING },
+                conceptSummary: { type: Type.STRING },
+                likelyTrap: { type: Type.STRING },
+                reteachSteps: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                recheckPrompt: { type: Type.STRING },
+                recheckChoices: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                correctChoiceIndex: { type: Type.INTEGER },
+                checkExplanation: { type: Type.STRING },
+              },
+              required: [
+                'headline',
+                'conceptSummary',
+                'likelyTrap',
+                'reteachSteps',
+                'recheckPrompt',
+                'recheckChoices',
+                'correctChoiceIndex',
+                'checkExplanation',
+              ],
+            },
+          },
+        })
+    );
+
+    const parsed = JSON.parse(response.text || '{}') as Record<string, any>;
+    const choices = Array.isArray(parsed.recheckChoices)
+      ? parsed.recheckChoices.slice(0, 4).map((c: any) => String(c || '').trim()).filter(Boolean)
+      : [];
+    const safeIdx = Number.isInteger(Number(parsed.correctChoiceIndex))
+      ? Math.max(0, Math.min(Math.max(0, choices.length - 1), Number(parsed.correctChoiceIndex)))
+      : 0;
+
+    res.json({
+      headline: String(parsed.headline || `${chapter}: Misconception Diagnosis`).slice(0, 140),
+      conceptSummary: String(parsed.conceptSummary || explanation || '').slice(0, 500),
+      likelyTrap: String(parsed.likelyTrap || rootCause).slice(0, 260),
+      reteachSteps: Array.isArray(parsed.reteachSteps)
+        ? parsed.reteachSteps.slice(0, 4).map((s: any) => String(s || '').trim()).filter(Boolean)
+        : [],
+      recheckPrompt: String(parsed.recheckPrompt || '').slice(0, 500),
+      recheckChoices: choices,
+      correctChoiceIndex: safeIdx,
+      checkExplanation: String(parsed.checkExplanation || '').slice(0, 400),
+      modelUsed,
+    });
+  } catch (error: any) {
+    sendStructuredUpstreamError(res, error, '/api/ai/mistake-reteach', req.requestId);
   }
 });

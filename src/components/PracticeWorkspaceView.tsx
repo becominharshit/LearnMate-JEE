@@ -4,6 +4,7 @@ import { CBTQuestion, ConvertedTestRecord, ExamTrack } from '../utils/jeeEngine'
 
 export interface PracticeWorkspaceViewProps {
   onStartCBTMock: (mode?: ExamTrack, options?: { resume?: boolean }) => void;
+  onLaunchPaperCBT?: (paperTitle: string, examMode: ExamTrack, questions: CBTQuestion[]) => void;
   onOpenCustomTestModal: () => void;
   onOpenConvertOfflineModal: () => void;
   convertedTests: ConvertedTestRecord[];
@@ -16,6 +17,7 @@ export interface PracticeWorkspaceViewProps {
 
 export const PracticeWorkspaceView: React.FC<PracticeWorkspaceViewProps> = ({
   onStartCBTMock,
+  onLaunchPaperCBT,
   onOpenCustomTestModal,
   onOpenConvertOfflineModal,
   convertedTests,
@@ -28,6 +30,7 @@ export const PracticeWorkspaceView: React.FC<PracticeWorkspaceViewProps> = ({
   return (
     <PracticeDashboardView
       onStartCBTMock={onStartCBTMock}
+      onLaunchPaperCBT={onLaunchPaperCBT}
       onOpenCustomTestModal={onOpenCustomTestModal}
       onOpenConvertOfflineModal={onOpenConvertOfflineModal}
       convertedTests={convertedTests}

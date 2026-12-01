@@ -7,6 +7,7 @@ import {
   handleFirestoreError,
   handleGoogleRedirectResult,
   createDemoGuestSession,
+  updateFirebaseDisplayName,
   OperationType,
 } from '../firebase';
 import { User as FirebaseUser } from 'firebase/auth';
@@ -14,6 +15,8 @@ import {
   doc,
   setDoc,
   getDoc,
+  getDocs,
+  deleteDoc,
   collection,
   onSnapshot,
   query,
@@ -58,6 +61,7 @@ import {
   listConvertedTestsOnDevice,
   listStudyMaterialsOnDevice,
   removeStudyMaterialFromDevice,
+  deleteStudyMaterialFromFirestore,
   saveConvertedTestOnDevice,
   saveStudyMaterialOnDevice,
   purgeUserFirestoreData,
@@ -80,6 +84,50 @@ export type StudySubTabId =
   | 'AI Tutor'
   | 'Create'
   | 'Resources';
+
+export interface MockHistoryEntry {
+  attemptId: string;
+  mockTitle: string;
+  examType: string;
+  score: number;
+  maxMarks: number;
+  accuracy: number;
+  correctCount: number;
+  incorrectCount: number;
+  skippedCount: number;
+  estimatedPercentile?: number;
+  subjectBreakdown?: Record<string, { score: number; maxMarks: number; correct: number; incorrect: number }>;
+  createdAtIso: string;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms = 6000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('FIRESTORE_TIMEOUT')), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function hasPersistedAuthHint(): boolean {
+  try {
+    if (localStorage.getItem('learnmate_last_session_hint') === '1') return true;
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('firebase:authUser:')) return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
 
 export function useLearnMateAppState() {
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
@@ -123,11 +171,12 @@ export function useLearnMateAppState() {
   const [addMaterialOpen, setAddMaterialOpen] = useState<boolean>(false);
   const [addMaterialInitialTab, setAddMaterialInitialTab] = useState<
     'pdf' | 'photo' | 'youtube' | 'text' | 'drive'
-  >('youtube');
+  >('pdf');
   const [studyToolsOpen, setStudyToolsOpen] = useState<boolean>(false);
   const [focusTimerOpen, setFocusTimerOpen] = useState<boolean>(false);
   const [focusSecondsLeft, setFocusSecondsLeft] = useState<number>(25 * 60);
   const [focusRunning, setFocusRunning] = useState<boolean>(false);
+  const [focusTaskTitle, setFocusTaskTitle] = useState<string | null>(null);
   const [searchModalOpen, setSearchModalOpen] = useState<boolean>(false);
   const [globalSearchQuery, setGlobalSearchQuery] = useState<string>('');
   const [voiceTutorOpen, setVoiceTutorOpen] = useState<boolean>(false);
@@ -168,6 +217,8 @@ export function useLearnMateAppState() {
     questions: CBTQuestion[];
     durationMinutes: number;
     paperTitle: string;
+    convertedTestId?: string;
+    gradingToken?: string;
   } | null>(null);
 
   const startCBTMockSession = (mode: ExamTrack = 'JEE Main', options?: { resume?: boolean }) => {
@@ -183,12 +234,16 @@ export function useLearnMateAppState() {
     durationMinutes: number;
     paperTitle: string;
     examMode?: ExamTrack;
+    convertedTestId?: string;
+    gradingToken?: string;
   }) => {
     const resolvedMode: ExamTrack = config.examMode || 'JEE Main';
     setCustomCbtConfig({
       questions: config.questions,
       durationMinutes: config.durationMinutes,
       paperTitle: config.paperTitle,
+      convertedTestId: config.convertedTestId,
+      gradingToken: config.gradingToken,
     });
     setCbtExamMode(resolvedMode);
     setCbtResumeFromDraft(false);
@@ -201,6 +256,9 @@ export function useLearnMateAppState() {
   const [clueCoins, setClueCoins] = useState<number>(6);
   const [sm2ReviewedCount, setSm2ReviewedCount] = useState<number>(0);
   const [lastMockScore, setLastMockScore] = useState<number | null>(null);
+  const [mockHistory, setMockHistory] = useState<MockHistoryEntry[]>([]);
+  const [completedChapterIds, setCompletedChapterIds] = useState<string[]>([]);
+  const [verificationBannerDismissed, setVerificationBannerDismissed] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [studentProfile, setStudentProfile] = useState<StudentProfileData>({
@@ -216,6 +274,8 @@ export function useLearnMateAppState() {
   });
 
   const hydratedTasksUidRef = useRef<string | null>(null);
+  const syncedTaskIdsRef = useRef<Set<string>>(new Set());
+  const hydratedGamificationUidRef = useRef<string | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -253,10 +313,15 @@ export function useLearnMateAppState() {
   useEffect(() => {
     if (!currentUser) {
       hydratedTasksUidRef.current = null;
+      hydratedGamificationUidRef.current = null;
+      syncedTaskIdsRef.current.clear();
       setTasks([]);
+      setCreations([]);
       setMistakesNotebook([]);
       setSm2Cards([]);
       setConvertedTests([]);
+      setMockHistory([]);
+      setCompletedChapterIds([]);
       setSubscriptionTier('free');
       setSubscriptionStatus('active');
       setBillingError(null);
@@ -267,6 +332,8 @@ export function useLearnMateAppState() {
     runOneTimeTenantMigration(uid).catch(() => {});
 
     let restoredTasks: StudyTaskItem[] = [];
+    let restoredMockHistory: MockHistoryEntry[] = [];
+    let restoredCreations: CreationItem[] = [];
     try {
       const mRaw = localStorage.getItem(`learnmate_${uid}_mistakes_notebook`);
       if (mRaw) setMistakesNotebook(JSON.parse(mRaw));
@@ -283,6 +350,45 @@ export function useLearnMateAppState() {
         setSm2ReviewedCount(Math.max(0, Number(reviewedRaw)));
       } else {
         setSm2ReviewedCount(0);
+      }
+
+      const gRaw = localStorage.getItem(`learnmate_${uid}_gamification`);
+      if (gRaw) {
+        const parsedG = JSON.parse(gRaw);
+        if (parsedG && typeof parsedG === 'object') {
+          const loadedXp = typeof parsedG.xp === 'number' && Number.isFinite(parsedG.xp) ? Math.max(0, parsedG.xp) : 0;
+          const loadedStreak = typeof parsedG.streakDays === 'number' && Number.isFinite(parsedG.streakDays) ? Math.max(0, parsedG.streakDays) : 0;
+          setXp(loadedXp);
+          setLevel(Math.max(1, Math.floor(loadedXp / 250) + 1));
+          setStreakDays(loadedStreak);
+        }
+      }
+
+      const mhRaw = localStorage.getItem(`learnmate_${uid}_mock_history`);
+      if (mhRaw) {
+        const parsedMh = JSON.parse(mhRaw);
+        if (Array.isArray(parsedMh)) {
+          restoredMockHistory = parsedMh;
+          if (parsedMh.length > 0 && typeof parsedMh[0]?.score === 'number') {
+            const first = parsedMh[0];
+            const scaled = Math.max(-100, Math.min(720, Math.round((first.score / Math.max(1, first.maxMarks || 300)) * 300)));
+            setLastMockScore(scaled);
+          }
+        }
+      }
+
+      const ccRaw = localStorage.getItem(`learnmate_${uid}_completed_chapters`);
+      if (ccRaw) {
+        const parsedCc = JSON.parse(ccRaw);
+        if (Array.isArray(parsedCc)) setCompletedChapterIds(parsedCc.filter((x) => typeof x === 'string'));
+      } else {
+        setCompletedChapterIds([]);
+      }
+
+      const crRaw = localStorage.getItem(`learnmate_${uid}_creations`);
+      if (crRaw) {
+        const parsedCr = JSON.parse(crRaw);
+        if (Array.isArray(parsedCr)) restoredCreations = parsedCr;
       }
 
       const tRaw = localStorage.getItem(`learnmate_${uid}_tasks`);
@@ -308,18 +414,125 @@ export function useLearnMateAppState() {
       // ignore storage errors
     }
 
+    setMockHistory(restoredMockHistory);
+    setCreations(restoredCreations);
     setTasks(restoredTasks);
     hydratedTasksUidRef.current = uid;
+    hydratedGamificationUidRef.current = uid;
 
     if (!isLocalOrDemoUid(uid) && isFirebaseConfigured && db) {
-      const tasksRef = doc(db, 'users', uid, 'tasks', 'study_tasks');
-      getDoc(tasksRef)
+      withTimeout(getDocs(collection(db, 'users', uid, 'tasks')), 6000)
         .then((snap) => {
-          if (snap.exists()) {
-            const items = snap.data()?.items;
-            if (Array.isArray(items) && restoredTasks.length === 0) {
-              setTasks(items as StudyTaskItem[]);
+          const cloudTasks: StudyTaskItem[] = snap.docs
+            .map((d) => {
+              const data = d.data();
+              if (!data || typeof data.title !== 'string') return null;
+              syncedTaskIdsRef.current.add(d.id);
+              const dueStr = String(data.dueLabel || 'Today');
+              const durMatch = dueStr.match(/(\d+)\s*m/i);
+              return {
+                id: d.id,
+                title: data.title,
+                durationMin: durMatch ? Number(durMatch[1]) : 25,
+                completed: Boolean(data.completed),
+                dueDate: dueStr,
+              } as StudyTaskItem;
+            })
+            .filter((x): x is StudyTaskItem => Boolean(x));
+          if (cloudTasks.length > 0 && restoredTasks.length === 0) {
+            setTasks(cloudTasks);
+          }
+        })
+        .catch(() => {});
+
+      withTimeout(getDocs(collection(db, 'users', uid, 'creations')), 6000)
+        .then((snap) => {
+          const cloudCreations: CreationItem[] = [];
+          snap.docs.forEach((d) => {
+            const data = d.data();
+            if (!data || typeof data.title !== 'string') return;
+            let parsedPayload: Record<string, any> = {};
+            try {
+              parsedPayload = typeof data.payload === 'string' ? JSON.parse(data.payload) : {};
+            } catch {
+              parsedPayload = { assetData: String(data.payload || '') };
             }
+            const mappedType: CreationItem['type'] =
+              data.category === 'animated'
+                ? 'video'
+                : data.category === 'three3d'
+                ? '3d'
+                : data.category === 'visual'
+                ? 'visual'
+                : 'diagram';
+            cloudCreations.push({
+              id: d.id,
+              type: mappedType,
+              title: data.title,
+              prompt: data.prompt || data.title,
+              subject: data.subject || 'Physics',
+              preset: parsedPayload.preset,
+              assetData: typeof parsedPayload.assetData === 'string' ? parsedPayload.assetData : String(data.payload || ''),
+              resolutionOrRatio: parsedPayload.resolutionOrRatio,
+            });
+          });
+          if (cloudCreations.length > 0) {
+            setCreations((prev) => {
+              const map = new Map<string, CreationItem>();
+              cloudCreations.forEach((c) => map.set(c.id, c));
+              prev.forEach((c) => map.set(c.id, c));
+              return Array.from(map.values());
+            });
+          }
+        })
+        .catch(() => {});
+
+      withTimeout(getDocs(collection(db, 'users', uid, 'mockAttempts')), 6000)
+        .then((snap) => {
+          const cloudAttempts: MockHistoryEntry[] = snap.docs
+            .map((d) => {
+              const data = d.data();
+              if (!data || typeof data.score !== 'number') return null;
+              let parsedReport: any = {};
+              try {
+                parsedReport = typeof data.summaryReport === 'string' ? JSON.parse(data.summaryReport) : {};
+              } catch {
+                parsedReport = {};
+              }
+              return {
+                attemptId: d.id,
+                mockTitle: data.mockTitle || 'CBT Mock',
+                examType: data.examType || 'Main',
+                score: data.score,
+                maxMarks: data.maxMarks || 300,
+                accuracy: data.accuracy || 0,
+                correctCount: data.correctCount || 0,
+                incorrectCount: data.incorrectCount || 0,
+                skippedCount: data.skippedCount || 0,
+                estimatedPercentile: parsedReport.estimatedPercentile,
+                subjectBreakdown: parsedReport.subjectBreakdown,
+                createdAtIso:
+                  typeof data.createdAt?.toDate === 'function'
+                    ? data.createdAt.toDate().toISOString()
+                    : parsedReport.verifiedAtIso || new Date().toISOString(),
+              } as MockHistoryEntry;
+            })
+            .filter((x): x is MockHistoryEntry => Boolean(x));
+          if (cloudAttempts.length > 0) {
+            setMockHistory((prev) => {
+              const map = new Map<string, MockHistoryEntry>();
+              cloudAttempts.forEach((a) => map.set(a.attemptId, a));
+              prev.forEach((a) => map.set(a.attemptId, a));
+              const merged = Array.from(map.values()).sort((a, b) =>
+                b.createdAtIso.localeCompare(a.createdAtIso)
+              );
+              try {
+                localStorage.setItem(`learnmate_${uid}_mock_history`, JSON.stringify(merged.slice(0, 40)));
+              } catch {
+                // ignore
+              }
+              return merged.slice(0, 40);
+            });
           }
         })
         .catch(() => {});
@@ -370,17 +583,81 @@ export function useLearnMateAppState() {
       // ignore storage errors
     }
     if (!isLocalOrDemoUid(uid) && isFirebaseConfigured && db) {
-      setDoc(
-        doc(db, 'users', uid, 'tasks', 'study_tasks'),
-        { items: tasks, updatedAt: serverTimestamp() },
-        { merge: true }
-      ).catch(() => {});
+      const currentIds = new Set(tasks.map((t) => t.id));
+      for (const prevId of syncedTaskIdsRef.current) {
+        if (!currentIds.has(prevId)) {
+          deleteDoc(doc(db, 'users', uid, 'tasks', prevId)).catch(() => {});
+          syncedTaskIdsRef.current.delete(prevId);
+        }
+      }
+      for (const task of tasks) {
+        const lowerTitle = task.title.toLowerCase();
+        const inferredSubject: 'Physics' | 'Chemistry' | 'Mathematics' =
+          lowerTitle.includes('chem') || lowerTitle.includes('organic') || lowerTitle.includes('inorganic')
+            ? 'Chemistry'
+            : lowerTitle.includes('math') || lowerTitle.includes('calc') || lowerTitle.includes('algebra')
+            ? 'Mathematics'
+            : 'Physics';
+        const safeTaskId = task.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+        if (!safeTaskId) continue;
+        syncedTaskIdsRef.current.add(safeTaskId);
+        setDoc(
+          doc(db, 'users', uid, 'tasks', safeTaskId),
+          {
+            userId: uid,
+            title: task.title.slice(0, 195) || 'Study Task',
+            subject: inferredSubject,
+            dueLabel: `${task.dueDate || 'Today'} · ${Math.max(5, Math.min(240, Math.round(task.durationMin || 25)))}m`.slice(0, 48),
+            completed: Boolean(task.completed),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
     }
   }, [tasks, currentUser?.uid]);
 
+  // Persist XP, computed Level & Streak across reloads
+  useEffect(() => {
+    const computedLevel = Math.max(1, Math.floor(xp / 250) + 1);
+    if (computedLevel !== level) {
+      setLevel(computedLevel);
+    }
+    if (!currentUser || hydratedGamificationUidRef.current !== currentUser.uid) return;
+    const uid = currentUser.uid;
+    try {
+      localStorage.setItem(
+        `learnmate_${uid}_gamification`,
+        JSON.stringify({ xp, level: computedLevel, streakDays })
+      );
+    } catch {
+      // ignore
+    }
+    if (!isLocalOrDemoUid(uid) && isFirebaseConfigured && db) {
+      setDoc(
+        doc(db, 'users', uid),
+        { xp, level: computedLevel, streakDays, updatedAt: serverTimestamp() },
+        { merge: true }
+      ).catch(() => {});
+    }
+  }, [xp, streakDays, currentUser?.uid]);
+
+  useEffect(() => {
+    if (!currentUser || hydratedGamificationUidRef.current !== currentUser.uid) return;
+    try {
+      localStorage.setItem(
+        `learnmate_${currentUser.uid}_completed_chapters`,
+        JSON.stringify(completedChapterIds)
+      );
+    } catch {
+      // ignore
+    }
+  }, [completedChapterIds, currentUser?.uid]);
+
   /**
    * Authoritative Billing Checkout flow: NEVER upgrades tier client-side in localStorage.
-   * Honestly reports PAYMENTS_NOT_CONFIGURED (503) when gateway keys are absent.
+   * Supports Stripe redirect, Razorpay modal, and honest 503 reporting when unconfigured.
    */
   const handleStartCheckout = async (planId: 'pro_aspirant' | 'institute_cohort' = 'pro_aspirant') => {
     setBillingError(null);
@@ -397,6 +674,65 @@ export function useLearnMateAppState() {
       showToast(msg);
       return;
     }
+
+    const checkoutData = res.data as any;
+    if (
+      checkoutData.provider === 'stripe' &&
+      typeof checkoutData.checkoutUrl === 'string' &&
+      checkoutData.checkoutUrl.startsWith('https://checkout.stripe.com/')
+    ) {
+      window.location.assign(checkoutData.checkoutUrl);
+      return;
+    }
+
+    if (
+      checkoutData.provider === 'razorpay' &&
+      checkoutData.orderId &&
+      checkoutData.razorpayKeyId
+    ) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          if ((window as any).Razorpay) {
+            resolve();
+            return;
+          }
+          const script = document.createElement('script');
+          script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+          script.async = true;
+          script.onload = () => resolve();
+          script.onerror = () => reject(new Error('Failed to load Razorpay checkout SDK'));
+          document.head.appendChild(script);
+        });
+        const rzp = new (window as any).Razorpay({
+          key: checkoutData.razorpayKeyId,
+          order_id: checkoutData.orderId,
+          amount: checkoutData.amountInr ? checkoutData.amountInr * 100 : undefined,
+          currency: 'INR',
+          name: 'LearnMate JEE',
+          description: `${planId === 'institute_cohort' ? 'Institute Cohort' : 'Pro Aspirant'} (${billingCycle})`,
+          prefill: {
+            name: studentProfile.displayName,
+            email: studentProfile.email,
+          },
+          handler: async () => {
+            showToast('Payment submitted! Verifying webhook entitlement...');
+            const updated = await fetchCommercialEntitlements();
+            if (updated.ok && updated.data) {
+              setSubscriptionTier(updated.data.tier || 'free');
+              setSubscriptionStatus(updated.data.status || 'active');
+            }
+          },
+        });
+        rzp.open();
+        return;
+      } catch (err: any) {
+        const msg = err?.message || 'Unable to launch Razorpay checkout widget.';
+        setBillingError(msg);
+        showToast(msg);
+        return;
+      }
+    }
+
     showToast(`Checkout session created (${res.data.sessionId}). Awaiting verified payment completion.`);
   };
 
@@ -453,6 +789,13 @@ export function useLearnMateAppState() {
   };
 
   const handleVerifyMistakeRecheck = (mistakeId: string, passed: boolean) => {
+    const existingEntry = mistakesNotebook.find((m) => m.id === mistakeId);
+    const alreadyPassed = Boolean(existingEntry?.recheckPassed);
+    if (passed && alreadyPassed) {
+      showToast('Already verified as mastered.');
+      return;
+    }
+
     setMistakesNotebook((prev) => {
       const next = prev.map((m) => {
         if (m.id !== mistakeId) return m;
@@ -589,6 +932,10 @@ export function useLearnMateAppState() {
     setClueCoins(6);
     setSm2ReviewedCount(0);
     setLastMockScore(null);
+    setMockHistory([]);
+    setCompletedChapterIds([]);
+    setVerificationBannerDismissed(false);
+    setFocusTaskTitle(null);
     setSubscriptionTier('free');
     await clearAllIndexedDbDocuments();
     await logoutUser(uid);
@@ -664,7 +1011,7 @@ export function useLearnMateAppState() {
 
     const fallbackTimer = setTimeout(() => {
       setAuthLoading(false);
-    }, 1500);
+    }, hasPersistedAuthHint() ? 4000 : 250);
 
     const unsubscribe = initAuth(
       async (user) => {
@@ -698,34 +1045,38 @@ export function useLearnMateAppState() {
 
         const userRef = doc(db, 'users', user.uid);
         try {
-          const snap = await getDoc(userRef);
+          const snap = await withTimeout(getDoc(userRef), 6000);
           if (!snap.exists()) {
             const defaultName = (
+              localParsed.displayName ||
               user.displayName ||
               user.email?.split('@')[0] ||
               'JEE Aspirant'
             ).slice(0, 95);
-            await setDoc(userRef, {
-              userId: user.uid,
-              displayName: defaultName,
-              targetExam: 'JEE Main 2027',
-              preferredLanguage: 'English',
-              streakDays: 0,
-              xp: 0,
-              level: 1,
-              focusMinutes: 0,
-              physicsMastery: 0,
-              chemistryMastery: 0,
-              mathsMastery: 0,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
             setStudentProfile((prev) => ({
               ...prev,
               ...localParsed,
-              displayName: localParsed.displayName || defaultName,
+              displayName: defaultName,
               email: user.email || '',
             }));
+            await withTimeout(
+              setDoc(userRef, {
+                userId: user.uid,
+                displayName: defaultName,
+                targetExam: 'JEE Main 2027',
+                preferredLanguage: 'English',
+                streakDays: 0,
+                xp: 0,
+                level: 1,
+                focusMinutes: 0,
+                physicsMastery: 0,
+                chemistryMastery: 0,
+                mathsMastery: 0,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              }),
+              6000
+            );
           } else {
             const data = snap.data();
             setStudentProfile((prev) => ({
@@ -738,6 +1089,21 @@ export function useLearnMateAppState() {
                 user.email?.split('@')[0] ||
                 'JEE Aspirant',
               email: user.email || '',
+              avatarColor: localParsed.avatarColor || data.avatarColor || prev.avatarColor,
+              batchStatus: localParsed.batchStatus || data.batchStatus || prev.batchStatus,
+              coachingName: localParsed.coachingName || data.coachingName || prev.coachingName,
+              targetRankOrPercentile:
+                localParsed.targetRankOrPercentile ||
+                data.targetRankOrPercentile ||
+                prev.targetRankOrPercentile,
+              dailyGoalHours:
+                typeof localParsed.dailyGoalHours === 'number'
+                  ? localParsed.dailyGoalHours
+                  : typeof data.dailyGoalHours === 'number'
+                  ? data.dailyGoalHours
+                  : prev.dailyGoalHours,
+              preferredCurrency:
+                localParsed.preferredCurrency || data.preferredCurrency || prev.preferredCurrency,
               targetExam:
                 (localParsed.targetExam as StudentProfileData['targetExam']) ||
                 data.targetExam ||
@@ -747,11 +1113,21 @@ export function useLearnMateAppState() {
                 data.preferredLanguage ||
                 'English',
             }));
-            if (typeof data.xp === 'number') setXp(data.xp);
-            if (typeof data.level === 'number') setLevel(data.level);
-            if (typeof data.streakDays === 'number') setStreakDays(data.streakDays);
+            if (typeof data.xp === 'number') setXp((prev) => Math.max(prev, data.xp));
+            if (typeof data.level === 'number') setLevel((prev) => Math.max(prev, data.level));
+            if (typeof data.streakDays === 'number') setStreakDays((prev) => Math.max(prev, data.streakDays));
           }
         } catch (err: any) {
+          setStudentProfile((prev) => ({
+            ...prev,
+            ...localParsed,
+            displayName:
+              localParsed.displayName ||
+              user.displayName ||
+              user.email?.split('@')[0] ||
+              'JEE Aspirant',
+            email: user.email || '',
+          }));
           if (err?.code === 'permission-denied') {
             showToast('Verify your email address to enable Firestore cloud profile sync.');
           }
@@ -897,49 +1273,79 @@ export function useLearnMateAppState() {
   const handleSaveStudentProfile = async (updated: StudentProfileData) => {
     setStudentProfile(updated);
     if (!currentUser) return;
-    localStorage.setItem(`learnmate_profile_${currentUser.uid}`, JSON.stringify(updated));
+    try {
+      localStorage.setItem(`learnmate_profile_${currentUser.uid}`, JSON.stringify(updated));
+    } catch {
+      // ignore storage errors
+    }
     if (!isLocalOrDemoUid(currentUser.uid) && isFirebaseConfigured && db) {
+      await updateFirebaseDisplayName(updated.displayName);
       const userRef = doc(db, 'users', currentUser.uid);
       try {
-        const snap = await getDoc(userRef);
-        const existingData = snap.exists() ? snap.data() : {};
-        await setDoc(userRef, {
-          userId: currentUser.uid,
-          displayName: updated.displayName.slice(0, 95) || 'JEE Aspirant',
-          targetExam:
-            updated.targetExam === 'JEE Advanced 2027' ||
-            updated.targetExam === 'NEET UG 2027' ||
-            updated.targetExam === 'BITSAT 2027' ||
-            updated.targetExam === 'JEE Main 2028'
-              ? updated.targetExam
-              : 'JEE Main 2027',
-          preferredLanguage:
-            updated.preferredLanguage === 'Hinglish'
-              ? 'Hinglish'
-              : updated.preferredLanguage === 'Hindi'
-              ? 'Hindi'
-              : 'English',
-          ...(updated.preferredCurrency ? { preferredCurrency: updated.preferredCurrency } : {}),
-          ...(typeof updated.isMinor === 'boolean' ? { isMinor: updated.isMinor } : {}),
-          ...(updated.guardianEmail ? { guardianEmail: updated.guardianEmail.slice(0, 120) } : {}),
-          ...(typeof updated.guardianConsentAccepted === 'boolean'
-            ? { guardianConsentAccepted: updated.guardianConsentAccepted }
-            : {}),
-          streakDays: typeof existingData.streakDays === 'number' ? existingData.streakDays : streakDays,
-          xp: typeof existingData.xp === 'number' ? existingData.xp : xp,
-          level: typeof existingData.level === 'number' ? existingData.level : level,
-          focusMinutes: typeof existingData.focusMinutes === 'number' ? existingData.focusMinutes : 0,
-          physicsMastery: typeof existingData.physicsMastery === 'number' ? existingData.physicsMastery : 0,
-          chemistryMastery: typeof existingData.chemistryMastery === 'number' ? existingData.chemistryMastery : 0,
-          mathsMastery: typeof existingData.mathsMastery === 'number' ? existingData.mathsMastery : 0,
-          createdAt: existingData.createdAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        let existingData: Record<string, any> = {};
+        try {
+          const snap = await withTimeout(getDoc(userRef), 6000);
+          existingData = snap.exists() ? snap.data() : {};
+        } catch {
+          existingData = {};
+        }
+        const safeDailyGoal = Math.max(
+          1,
+          Math.min(18, Math.round(Number(updated.dailyGoalHours) || 6))
+        );
+        await withTimeout(
+          setDoc(
+            userRef,
+            {
+              userId: currentUser.uid,
+              displayName: updated.displayName.slice(0, 95) || 'JEE Aspirant',
+              targetExam:
+                updated.targetExam === 'JEE Advanced 2027' ||
+                updated.targetExam === 'NEET UG 2027' ||
+                updated.targetExam === 'BITSAT 2027' ||
+                updated.targetExam === 'JEE Main 2028'
+                  ? updated.targetExam
+                  : 'JEE Main 2027',
+              preferredLanguage:
+                updated.preferredLanguage === 'Hinglish'
+                  ? 'Hinglish'
+                  : updated.preferredLanguage === 'Hindi'
+                  ? 'Hindi'
+                  : 'English',
+              ...(updated.preferredCurrency ? { preferredCurrency: updated.preferredCurrency.slice(0, 10) } : {}),
+              ...(updated.avatarColor ? { avatarColor: updated.avatarColor.slice(0, 32) } : {}),
+              ...(updated.batchStatus ? { batchStatus: updated.batchStatus.slice(0, 40) } : {}),
+              ...(updated.coachingName ? { coachingName: updated.coachingName.slice(0, 120) } : {}),
+              ...(updated.targetRankOrPercentile
+                ? { targetRankOrPercentile: updated.targetRankOrPercentile.slice(0, 60) }
+                : {}),
+              dailyGoalHours: safeDailyGoal,
+              ...(typeof updated.isMinor === 'boolean' ? { isMinor: updated.isMinor } : {}),
+              ...(updated.guardianEmail ? { guardianEmail: updated.guardianEmail.slice(0, 120) } : {}),
+              ...(typeof updated.guardianConsentAccepted === 'boolean'
+                ? { guardianConsentGiven: updated.guardianConsentAccepted }
+                : {}),
+              streakDays: typeof existingData.streakDays === 'number' ? existingData.streakDays : streakDays,
+              xp: typeof existingData.xp === 'number' ? existingData.xp : xp,
+              level: typeof existingData.level === 'number' ? existingData.level : level,
+              focusMinutes: typeof existingData.focusMinutes === 'number' ? existingData.focusMinutes : 0,
+              physicsMastery: typeof existingData.physicsMastery === 'number' ? existingData.physicsMastery : 0,
+              chemistryMastery: typeof existingData.chemistryMastery === 'number' ? existingData.chemistryMastery : 0,
+              mathsMastery: typeof existingData.mathsMastery === 'number' ? existingData.mathsMastery : 0,
+              createdAt: existingData.createdAt || serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          ),
+          6000
+        );
       } catch (err: any) {
         if (err?.code === 'permission-denied') {
           showToast('Saved locally. Verify email to enable cloud profile updates.');
           return;
         }
+        showToast('Saved on this device. Cloud profile sync is currently unavailable.');
+        return;
       }
     }
     showToast('Student profile & JEE target preferences saved!');
@@ -1081,15 +1487,21 @@ export function useLearnMateAppState() {
     pageNumber: number,
     updatedPage: NotePageData
   ) => {
+    const ownerUid = materialOwner.current;
+    const matItem = materials.find((m) => m.id === materialId);
     setMaterialBundles((prev) => {
       const existing = prev[materialId];
       if (!existing) return prev;
+      const nextBundle: MaterialStudyBundle = {
+        ...existing,
+        pages: existing.pages.map((p) => (p.pageNumber === pageNumber ? updatedPage : p)),
+      };
+      if (ownerUid && matItem) {
+        void saveStudyMaterialOnDevice(ownerUid, matItem, nextBundle).catch(() => {});
+      }
       return {
         ...prev,
-        [materialId]: {
-          ...existing,
-          pages: existing.pages.map((p) => (p.pageNumber === pageNumber ? updatedPage : p)),
-        },
+        [materialId]: nextBundle,
       };
     });
     showToast(`Saved annotated Page ${pageNumber} back to your library!`);
@@ -1103,6 +1515,9 @@ export function useLearnMateAppState() {
     } catch {
       if (materialOwner.current === uid) showToast('Unable to remove material from this device.');
       return;
+    }
+    if (!isLocalOrDemoUid(uid)) {
+      void deleteStudyMaterialFromFirestore(uid, matId).catch(() => {});
     }
     if (materialOwner.current !== uid) return;
     savedMaterialIds.current.delete(matId);
@@ -1120,9 +1535,52 @@ export function useLearnMateAppState() {
   };
 
   const handleSaveCreation = async (creation: Omit<CreationItem, 'id'>) => {
-    const item: CreationItem = { ...creation, id: `cr-${Date.now()}` };
-    setCreations((prev) => [item, ...prev]);
+    const id = `cr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const item: CreationItem = { ...creation, id };
+    setCreations((prev) => {
+      const next = [item, ...prev].slice(0, 60);
+      if (currentUser?.uid) {
+        try {
+          localStorage.setItem(`learnmate_${currentUser.uid}_creations`, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+      }
+      return next;
+    });
     showToast(`Saved "${creation.title}" to your Create Library!`);
+    if (currentUser && !isLocalOrDemoUid(currentUser.uid) && isFirebaseConfigured && db) {
+      const mappedCategory =
+        creation.type === 'video'
+          ? 'animated'
+          : creation.type === '3d'
+          ? 'three3d'
+          : creation.type === 'visual'
+          ? 'visual'
+          : 'diagram';
+      const validSubject =
+        creation.subject === 'Physics' ||
+        creation.subject === 'Chemistry' ||
+        creation.subject === 'Mathematics'
+          ? creation.subject
+          : 'All';
+      const safePayload = JSON.stringify({
+        assetData: item.assetData,
+        preset: item.preset,
+        resolutionOrRatio: item.resolutionOrRatio,
+      }).slice(0, 99000);
+      setDoc(doc(db, 'users', currentUser.uid, 'creations', id), {
+        userId: currentUser.uid,
+        title: creation.title.slice(0, 195),
+        prompt: (creation.prompt || creation.title).slice(0, 950),
+        category: mappedCategory,
+        subject: validSubject,
+        sourceLabel: (selectedMaterial?.title || 'Create Studio').slice(0, 195),
+        payload: safePayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
   };
 
   const handleAddFlashcard = async (node: MindMapNodeItem) => {
@@ -1193,41 +1651,53 @@ export function useLearnMateAppState() {
     }
 
     const activePaperTitle = customCbtConfig?.paperTitle || `${cbtExamMode} CBT Mock`;
-    const activeDurationMins = customCbtConfig?.durationMinutes || 180;
-    setCustomCbtConfig(null);
-
-    if (currentUser && !isLocalOrDemoUid(currentUser.uid) && isFirebaseConfigured && db) {
-      const attemptRef = doc(db, 'users', currentUser.uid, 'mockAttempts', attemptId);
-      const mappedExamType =
-        cbtExamMode === 'JEE Advanced'
-          ? 'Advanced'
-          : cbtExamMode === 'NEET UG'
-          ? 'NEET UG'
-          : cbtExamMode === 'BITSAT'
-          ? 'BITSAT'
-          : 'Main';
-      try {
-        await setDoc(attemptRef, {
-          userId: currentUser.uid,
-          mockTitle: activePaperTitle.slice(0, 190),
-          examType: mappedExamType,
-          examVersion: 'jee-main-2027-paper1',
-          score: Math.max(-100, Math.min(720, Math.round(summary.totalScore))),
-          maxMarks,
-          accuracy: Math.max(0, Math.min(100, Number(summary.accuracyPct || 0))),
-          durationMinutes: Math.max(1, Math.min(360, Math.round(activeDurationMins))),
-          correctCount: summary.correctCount ?? 0,
-          incorrectCount: summary.incorrectCount ?? 0,
-          skippedCount: summary.unansweredCount ?? 0,
-          focusEvents: Math.max(0, Math.min(1000, focusEvents)),
-          summaryReport: JSON.stringify(summary).slice(0, 19000),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Non-blocking
+    const mappedExamType =
+      cbtExamMode === 'JEE Advanced'
+        ? 'Advanced'
+        : cbtExamMode === 'NEET UG'
+        ? 'NEET UG'
+        : cbtExamMode === 'BITSAT'
+        ? 'BITSAT'
+        : 'Main';
+    const historyEntry: MockHistoryEntry = {
+      attemptId,
+      mockTitle: activePaperTitle.slice(0, 190),
+      examType: mappedExamType,
+      score: Math.max(-100, Math.min(720, Math.round(summary.totalScore))),
+      maxMarks,
+      accuracy: Math.max(0, Math.min(100, Number(summary.accuracyPct || 0))),
+      correctCount: summary.correctCount ?? 0,
+      incorrectCount: summary.incorrectCount ?? 0,
+      skippedCount: summary.unansweredCount ?? 0,
+      createdAtIso: new Date().toISOString(),
+    };
+    setMockHistory((prev) => {
+      const next = [historyEntry, ...prev].slice(0, 40);
+      if (currentUser?.uid) {
+        try {
+          localStorage.setItem(`learnmate_${currentUser.uid}_mock_history`, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
       }
-    }
+      return next;
+    });
+    setCustomCbtConfig(null);
+  };
+
+  const handleStartTaskFocus = (task: StudyTaskItem) => {
+    const mins = Math.max(5, Math.min(180, Math.round(task.durationMin || 25)));
+    setFocusTaskTitle(task.title);
+    setFocusSecondsLeft(mins * 60);
+    setFocusRunning(true);
+    setFocusTimerOpen(true);
+    showToast(`Started ${mins}m focus timer for "${task.title}"`);
+  };
+
+  const handleToggleCompletedChapter = (chapterId: string) => {
+    setCompletedChapterIds((prev) =>
+      prev.includes(chapterId) ? prev.filter((id) => id !== chapterId) : [...prev, chapterId]
+    );
   };
 
   const handleSaveConvertedTest = async (record: ConvertedTestRecord) => {
@@ -1254,6 +1724,8 @@ export function useLearnMateAppState() {
       durationMinutes: record.durationMinutes,
       paperTitle: record.title,
       examMode: record.examMode,
+      convertedTestId: record.id,
+      gradingToken: record.gradingToken,
     });
   };
 
@@ -1307,6 +1779,9 @@ export function useLearnMateAppState() {
     setFocusSecondsLeft,
     focusRunning,
     setFocusRunning,
+    focusTaskTitle,
+    setFocusTaskTitle,
+    handleStartTaskFocus,
     searchModalOpen,
     setSearchModalOpen,
     globalSearchQuery,
@@ -1346,6 +1821,11 @@ export function useLearnMateAppState() {
     clueCoins,
     sm2ReviewedCount,
     lastMockScore,
+    mockHistory,
+    completedChapterIds,
+    handleToggleCompletedChapter,
+    verificationBannerDismissed,
+    setVerificationBannerDismissed,
     toastMessage,
     studentProfile,
     showToast,

@@ -6,6 +6,7 @@ import {
   PersistenceUnavailableError,
   resetDevPersistenceMemoryForTest,
 } from '../persistence/firestoreAdminStore';
+import { getPlanByTier } from '../../config/billingCatalog';
 
 export interface TokenBucketState {
   tokens: number;
@@ -43,9 +44,8 @@ function pruneMapIfNeeded<K, V>(map: Map<K, V>, maxEntries = MAX_MAP_ENTRIES): v
 }
 
 export function getTierLimits(tier: SubscriptionTier): { maxReq: number; maxTok: number } {
-  if (tier === 'institute') return { maxReq: 2500, maxTok: 2_500_000 };
-  if (tier === 'pro') return { maxReq: 500, maxTok: 500_000 };
-  return { maxReq: 25, maxTok: 25_000 };
+  const plan = getPlanByTier(tier);
+  return { maxReq: plan.aiRequestsPerDay, maxTok: plan.aiTokensPerDay };
 }
 
 export function getMaxRequestsPerMinute(): number {

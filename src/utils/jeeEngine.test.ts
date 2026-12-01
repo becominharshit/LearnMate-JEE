@@ -8,14 +8,18 @@ import {
   calculateNextSRSReview,
   formatSM2IntervalShort,
   generateChapterShardZ,
+  computeFactorial,
+  computeCombination,
+  canonicalizeNtaChapter,
   CBTQuestion,
 } from './jeeEngine.ts';
 import { selectSpeechSynthesisVoice } from './speechVoice.ts';
 import {
   generateMaterialStudyBundle,
   JEE_SYLLABUS_DATA,
-  CBT_MOCK_QUESTIONS,
 } from '../data/jeeInitialContent.ts';
+import { safeMathTruncate } from '../services/studyBundleBuilder.ts';
+import { CBT_MOCK_QUESTIONS } from '../server/data/examQuestionBanks.ts';
 import { validateAndIngestPYQPack } from '../services/pyqIngestionService.ts';
 
 test('detectJeeSubjectAndChapter auto-identifies Physics, Chemistry, and Mathematics chapters', () => {
@@ -546,7 +550,7 @@ test('resolveCbtSessionInit prevents custom tests from inheriting interrupted mo
 
 test('filterCustomTestQuestions enforces strict intersection with zero silent fallbacks', async () => {
   const { filterCustomTestQuestions } = await import('./jeeEngine.ts');
-  const { JEE_ADVANCED_PAPER_QUESTIONS } = await import('../data/jeeInitialContent.ts');
+  const { JEE_ADVANCED_PAPER_QUESTIONS } = await import('../server/data/examQuestionBanks.ts');
   const combinedPool = [...CBT_MOCK_QUESTIONS, ...JEE_ADVANCED_PAPER_QUESTIONS];
 
   // Impossible combination: Physics chapter selected while only Chemistry subject is selected
@@ -574,14 +578,21 @@ test('filterCustomTestQuestions enforces strict intersection with zero silent fa
   });
   assert.ok(multiOnly.every((q) => q.subject === 'Physics' && q.advancedFormat === 'multiple'));
 
-  // Chapter filter respects partial chapter inclusion without cross-chapter motion leakage
+  // Chapter filter respects canonical NTA chapter grouping without cross-chapter motion leakage
   const electroMatches = filterCustomTestQuestions({
     basePool: combinedPool,
     selectedSubjects: ['Physics'],
     selectedChapters: ['Electrostatics'],
   });
   assert.ok(electroMatches.length > 0);
-  assert.ok(electroMatches.every((q) => q.chapter.toLowerCase().includes('electrostatics')));
+  const electroCanon = canonicalizeNtaChapter('Electrostatics');
+  assert.ok(
+    electroMatches.every(
+      (q) =>
+        canonicalizeNtaChapter(q.chapter) === electroCanon ||
+        q.chapter.toLowerCase().includes('electrostatics')
+    )
+  );
 
   const motionPlaneMatches = filterCustomTestQuestions({
     basePool: combinedPool,
@@ -626,6 +637,31 @@ test('selectSpeechSynthesisVoice enforces persona BCP-47 locale separation', () 
   const pureEn = selectSpeechSynthesisVoice(mockVoices, 'pure_english', 'Apply Gauss Law.');
   assert.equal(pureEn.lang, 'en-US');
   assert.equal(pureEn.voice?.lang, 'en-US');
+});
+
+test('Regression: Group-15 hydride order, BigInt 20!, Electrostatics ShardZ hook, and safeMathTruncate', () => {
+  // 1. Group-15 hydride boiling point NCERT order: PH3 < AsH3 < NH3 < SbH3 < BiH3
+  const chemShards = generateChapterShardZ('The p-Block Elements', 'Chemistry');
+  const hydrideQ = chemShards.flatMap((s) => s.masteryQuestions).find((q) => /Group-15 hydrides/i.test(q.prompt));
+  assert.ok(hydrideQ, 'Expected Group-15 hydride boiling point question');
+  assert.match(hydrideQ!.explanation, /PH\}_3\s*<\s*\\text\{AsH\}_3\s*<\s*\\text\{NH\}_3\s*<\s*\\text\{SbH\}_3\s*<\s*\\text\{BiH\}_3/);
+  assert.equal(hydrideQ!.options[hydrideQ!.correctIndex].includes('BiH'), true);
+
+  // 2. Exact combinatorics precision (18! exact safe integer + BigInt nCr)
+  assert.equal(computeFactorial(18), 6402373705728000);
+  assert.equal(computeCombination(20, 10), 184756);
+
+  // 3. Chapter-specific ShardZ formula hook for Electrostatics (not generic mechanics)
+  const electroShards = generateChapterShardZ('Electrostatics', 'Physics');
+  assert.ok(/varepsilon|vec\{E\}|Phi_E/i.test(electroShards[0].formulaHook));
+
+  // 4. Math-safe truncation never leaves unmatched $ or ** markers
+  const raw = 'According to **Gauss Law**, the electric flux through a surface is $\\Phi_E = \\frac{q_{\\text{enc}}}{\\varepsilon_0}$ where $q_{\\text{enc}}$ is enclosed charge.';
+  const truncated = safeMathTruncate(raw, 72);
+  const dollarCount = (truncated.replace(/\$\$/g, '').match(/\$/g) || []).length;
+  assert.equal(dollarCount % 2, 0, `Expected balanced $ delimiters, got: ${truncated}`);
+  const boldCount = (truncated.match(/\*\*/g) || []).length;
+  assert.equal(boldCount % 2, 0, `Expected balanced ** markers, got: ${truncated}`);
 });
 
 

@@ -86,6 +86,11 @@ test('firestore.rules & storage.rules enforce tenant subcollections, migration l
     'Entitlements must be client read-only'
   );
   assert.ok(
+    rulesText.includes('match /mockAttempts/{attemptId}') &&
+      rulesText.includes('allow write: if false;'),
+    'Mock attempts must be server-written only'
+  );
+  assert.ok(
     rulesText.includes('match /convertedTests/{testId}') &&
       rulesText.includes('function isValidConvertedTest(data, userId)'),
     'Must enforce tenant-scoped convertedTests rules'

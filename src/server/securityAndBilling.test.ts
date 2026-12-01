@@ -6,6 +6,12 @@ import http from 'node:http';
 process.env.LEARNMATE_SKIP_AUTO_LISTEN = 'true';
 process.env.NODE_ENV = 'production';
 process.env.ALLOW_DEV_AUTH_BYPASS = 'false';
+process.env.FIREBASE_SERVICE_ACCOUNT_JSON = '';
+process.env.STRIPE_SECRET_KEY = '';
+process.env.STRIPE_WEBHOOK_SECRET = '';
+process.env.RAZORPAY_KEY_ID = '';
+process.env.RAZORPAY_KEY_SECRET = '';
+process.env.PAYMENT_WEBHOOK_SECRET = '';
 
 const { createLearnMateExpressApp } = await import('../../server');
 const {
@@ -264,4 +270,68 @@ test('resolveServerBindTarget honors --port/--host CLI flags over container PORT
     resolveServerBindTarget({}, ['node', 'server.ts']),
     { port: 3000, host: '0.0.0.0' }
   );
+});
+
+test('Public contact validation, mistake-reteach fail-closed auth, and unverified custom key rejection', async () => {
+  const { gradeCbtAttemptOnServer } = await import('./coreStudyEngine');
+
+  assert.throws(
+    () =>
+      gradeCbtAttemptOnServer({
+        attemptType: 'custom_drill',
+        questions: [
+          {
+            id: 'untrusted-client-question-1',
+            number: 1,
+            subject: 'Physics',
+            section: 'Section A',
+            chapter: 'Electrostatics',
+            stem: 'Test question',
+            options: ['A', 'B', 'C', 'D'],
+            correctIndex: 0,
+            explanation: 'Fake client explanation',
+          },
+        ],
+        responses: {
+          'untrusted-client-question-1': { status: 'answered', selectedOption: 0, timeSpentSec: 12 },
+        },
+        examMode: 'JEE Main',
+      }),
+    /unverified|UNKNOWN_OFFICIAL_QUESTION_ID/i
+  );
+
+  const srv = await startEphemeralServer();
+  try {
+    // 1. /api/ai/mistake-reteach rejects unauthenticated requests cleanly (401)
+    const reteachRes = await fetch(`${srv.baseUrl}/api/ai/mistake-reteach`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stem: 'Test' }),
+    });
+    assert.equal(reteachRes.status, 401);
+
+    // 2. /api/public/contact validates minimum description length (<5 chars -> 400) and accepts valid reports (200)
+    const shortRes = await fetch(`${srv.baseUrl}/api/public/contact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category: 'General Feedback', details: 'hi' }),
+    });
+    assert.equal(shortRes.status, 400);
+
+    const okRes = await fetch(`${srv.baseUrl}/api/public/contact`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        category: 'Question Key Discrepancy',
+        reference: 'Mock Q4',
+        details: 'Verified unit conversion step mismatch in sample explanation.',
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = (await okRes.json()) as { ok?: boolean; reportId?: string };
+    assert.equal(okJson.ok, true);
+    assert.ok(okJson.reportId);
+  } finally {
+    await srv.close();
+  }
 });

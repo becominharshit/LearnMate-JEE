@@ -13,6 +13,7 @@ import {
 import { EXPANDED_NTA_58_CHAPTERS, MicroShardTask } from '../data/expandedNta58Chapters';
 import { apiFetchWithAuth } from '../services/workspaceService';
 import { MathRichText } from './MathRichText';
+import { isAllowedRasterImageFile, RASTER_IMAGE_ACCEPT } from '../utils/rasterUploadGuard';
 
 export interface DynamicCompanionProps {
   activeChapterName?: string;
@@ -101,7 +102,12 @@ export const DynamicCompanion: React.FC<DynamicCompanionProps> = ({
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    if (!isAllowedRasterImageFile(file)) {
+      setAiReply('Please upload a PNG, JPG, or WEBP photo (SVG files are blocked for security).');
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
@@ -356,7 +362,7 @@ export const DynamicCompanion: React.FC<DynamicCompanionProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*"
+                  accept={RASTER_IMAGE_ACCEPT}
                   onChange={handleImageUpload}
                   className="hidden"
                 />

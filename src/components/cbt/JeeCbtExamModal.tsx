@@ -15,6 +15,8 @@ export interface JeeCbtExamModalProps {
   customQuestions?: CBTQuestion[];
   customDurationMinutes?: number;
   customPaperTitle?: string;
+  convertedTestId?: string;
+  gradingToken?: string;
   onSubmitMock: (
     summary: CBTMockSummary,
     focusEvents: number,
@@ -33,6 +35,8 @@ export const JeeCbtExamModal: React.FC<JeeCbtExamModalProps> = ({
   customQuestions,
   customDurationMinutes,
   customPaperTitle,
+  convertedTestId,
+  gradingToken,
   onSubmitMock,
   onExitMock,
   onRecordMistake,
@@ -47,6 +51,8 @@ export const JeeCbtExamModal: React.FC<JeeCbtExamModalProps> = ({
       customQuestions={customQuestions}
       customDurationMinutes={customDurationMinutes}
       customPaperTitle={customPaperTitle}
+      convertedTestId={convertedTestId}
+      gradingToken={gradingToken}
       onSubmitMock={onSubmitMock}
       onExitMock={onExitMock}
       onRecordMistake={onRecordMistake}

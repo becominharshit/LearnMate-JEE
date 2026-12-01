@@ -32,6 +32,43 @@ export function computeStableContentHash(input: string): string {
   return `h-${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
+/**
+ * Truncates text safely without leaving dangling `$ ...` or unbalanced `**` tokens
+ * so truncated snippets render cleanly through MathRichText without raw LaTeX leaks.
+ */
+export function safeMathTruncate(text: string, maxLen: number): string {
+  const clean = String(text || '').trim();
+  if (!clean || clean.length <= maxLen) return clean;
+  let sliced = clean.slice(0, maxLen).replace(/\s+\S*$/, '').trim() || clean.slice(0, maxLen);
+
+  const withoutDisplay = sliced.replace(/\$\$/g, '  ');
+  const singleDollarIndices: number[] = [];
+  for (let i = 0; i < withoutDisplay.length; i++) {
+    if (withoutDisplay[i] === '$') singleDollarIndices.push(i);
+  }
+  if (singleDollarIndices.length % 2 === 1) {
+    const lastOpen = singleDollarIndices[singleDollarIndices.length - 1];
+    const trimmed = sliced.slice(0, lastOpen).trim();
+    sliced = trimmed.length >= 16 ? trimmed : `${sliced}$`;
+  }
+
+  const displayMatches = sliced.match(/\$\$/g) || [];
+  if (displayMatches.length % 2 === 1) {
+    const lastDisplay = sliced.lastIndexOf('$$');
+    sliced = lastDisplay >= 16 ? sliced.slice(0, lastDisplay).trim() : `${sliced} $$`;
+  }
+
+  const boldMatches = sliced.match(/\*\*/g) || [];
+  if (boldMatches.length % 2 === 1) {
+    const lastBold = sliced.lastIndexOf('**');
+    if (lastBold >= 0) {
+      sliced = `${sliced.slice(0, lastBold)}${sliced.slice(lastBold + 2)}`.trim();
+    }
+  }
+
+  return `${sliced.replace(/[,:;(\s]+$/, '')}...`;
+}
+
 export function extractEquationsFromSourceText(text: string): string[] {
   const found: string[] = [];
   const cleanText = String(text || '');
@@ -315,7 +352,7 @@ export function buildGroundedMaterialStudyBundle(params: {
     const keyBullets =
       sentences.slice(0, 4).map((s, idx) => `**[${slice.citationId}] Key Takeaway ${idx + 1}**: ${s}`);
 
-    const firstSentence = sentences[0] || slice.text.slice(0, 180);
+    const firstSentence = sentences[0] || safeMathTruncate(slice.text, 180);
     const summaryEnglish = `Source Page ${slice.pageNumber} (${slice.citationId}) from "${title}": ${firstSentence}`;
 
     const quickNotes = buildQuickNotesForPage({
@@ -415,42 +452,48 @@ export function buildGroundedMaterialStudyBundle(params: {
     notes: `Provenance: source_extracted (${sourceType.toUpperCase()})`,
   }));
 
-  const mindMapNodes: MindMapNodeItem[] = pages.slice(0, 6).map((pg, idx) => ({
-    id: `${materialId}-node-${idx + 1}`,
-    title: `${chapter} • Page ${pg.pageNumber}`,
-    subtitle: `Source-linked summary (${pg.timestampRange || `Page ${pg.pageNumber}`})`,
-    colorClass:
-      idx % 3 === 0
-        ? 'bg-[#F1F5F9] dark:bg-[#1E293B]'
-        : idx % 3 === 1
-        ? 'bg-emerald-500/10 dark:bg-[#111827]'
-        : 'bg-amber-500/10 dark:bg-[#111827]',
-    borderClass:
-      idx % 3 === 0
-        ? 'border-zinc-300 dark:border-white/[0.12]'
-        : idx % 3 === 1
-        ? 'border-emerald-500/30 dark:border-emerald-500/30'
-        : 'border-amber-500/30 dark:border-amber-500/30',
-    pageRef: pg.timestampRange ? `${pg.timestampRange} (P${pg.pageNumber})` : `Page ${pg.pageNumber}`,
-    badgeType: idx === 0 ? 'High Weightage' : formulas[idx] ? 'Formula' : 'Exception Trap',
-    formulaLatex: formulas[idx]?.formula?.replace(/\$\$/g, '$'),
-    definition: pg.aiTutorSummary.english.slice(0, 220),
-    example: pg.sections[0]?.paragraphs?.[0]?.slice(0, 180) || `See Page ${pg.pageNumber} in source reader.`,
-    commonTrap: '*Check domain limits and SI units against original source notes.*',
-    subNodes: pg.sections[0]?.bullets?.slice(0, 2).map((b, bIdx) => ({
-      id: `${materialId}-sub-${idx + 1}-${bIdx + 1}`,
-      label: `Point ${bIdx + 1} (P${pg.pageNumber})`,
-      microNote: b.replace(/\*\*/g, '').slice(0, 140),
-    })),
-  }));
+  const mindMapNodes: MindMapNodeItem[] = pages.slice(0, 6).map((pg, idx) => {
+    const pageFormulas = pg.sections.flatMap((sec) => sec.formulas || []);
+    const matchedPageFormula = pageFormulas[0] || '';
+    return {
+      id: `${materialId}-node-${idx + 1}`,
+      title: `${chapter} • Page ${pg.pageNumber}`,
+      subtitle: `Source-linked summary (${pg.timestampRange || `Page ${pg.pageNumber}`})`,
+      colorClass:
+        idx % 3 === 0
+          ? 'bg-[#F1F5F9] dark:bg-[#1E293B]'
+          : idx % 3 === 1
+          ? 'bg-emerald-500/10 dark:bg-[#111827]'
+          : 'bg-amber-500/10 dark:bg-[#111827]',
+      borderClass:
+        idx % 3 === 0
+          ? 'border-zinc-300 dark:border-white/[0.12]'
+          : idx % 3 === 1
+          ? 'border-emerald-500/30 dark:border-emerald-500/30'
+          : 'border-amber-500/30 dark:border-amber-500/30',
+      pageRef: pg.timestampRange ? `${pg.timestampRange} (P${pg.pageNumber})` : `Page ${pg.pageNumber}`,
+      badgeType: idx === 0 ? 'High Weightage' : matchedPageFormula ? 'Formula' : 'Exception Trap',
+      formulaLatex: matchedPageFormula ? matchedPageFormula.replace(/\$\$/g, '$') : undefined,
+      definition: safeMathTruncate(pg.aiTutorSummary.english, 220),
+      example: pg.sections[0]?.paragraphs?.[0]
+        ? safeMathTruncate(pg.sections[0].paragraphs[0], 180)
+        : `See Page ${pg.pageNumber} in source reader.`,
+      commonTrap: '*Check domain limits and SI units against original source notes.*',
+      subNodes: pg.sections[0]?.bullets?.slice(0, 2).map((b, bIdx) => ({
+        id: `${materialId}-sub-${idx + 1}-${bIdx + 1}`,
+        label: `Point ${bIdx + 1} (P${pg.pageNumber})`,
+        microNote: safeMathTruncate(b.replace(/\*\*/g, ''), 140),
+      })),
+    };
+  });
 
   const stickyNotes: StickyNoteData[] = [
     {
       id: `${materialId}-sn-1`,
       title: `${chapter} — Source Digest`,
-      body:
-        pages[0]?.sections[0]?.paragraphs?.[0]?.slice(0, 200) ||
-        `Notes from "${title}" (${pages.length} page(s)).`,
+      body: pages[0]?.sections[0]?.paragraphs?.[0]
+        ? safeMathTruncate(pages[0].sections[0].paragraphs[0], 200)
+        : `Notes from "${title}" (${pages.length} page(s)).`,
       subject,
       color: 'amber',
     },

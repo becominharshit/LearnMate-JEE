@@ -57,6 +57,8 @@ export interface StudyWorkbenchViewProps {
   onEarnXp?: (xp: number, reason?: string) => void;
   clueCoins?: number;
   onAdjustClueCoins?: (delta: number) => void;
+  completedChapterIds?: string[];
+  onToggleCompletedChapter?: (chapterId: string) => void;
 }
 
 export const StudyWorkbenchView: React.FC<StudyWorkbenchViewProps> = (props) => {
@@ -220,9 +222,9 @@ export const StudyWorkbenchView: React.FC<StudyWorkbenchViewProps> = (props) => 
                   <div className="text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
                     {activeShard.title} · {activeShard.durationMinutes}m
                   </div>
-                  <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                    {activeShard.focusConcept}
-                  </p>
+                  <div className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
+                    <MathRichText content={activeShard.focusConcept} inline />
+                  </div>
                 </div>
                 <div className="text-xs">
                   <MathRichText content={activeShard.formulaHook} />

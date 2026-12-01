@@ -17,7 +17,7 @@ service firebase.storage {
         request.auth.uid == userId &&
         request.auth.token.email_verified == true &&
         request.resource.size <= 50 * 1024 * 1024 &&
-        request.resource.contentType.matches('application/pdf|image/.*|text/plain');
+        request.resource.contentType.matches('application/pdf|image/(png|jpeg|webp)|text/plain');
       allow delete: if request.auth != null &&
         request.auth.uid == userId &&
         request.auth.token.email_verified == true;

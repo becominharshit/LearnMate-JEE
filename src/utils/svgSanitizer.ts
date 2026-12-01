@@ -1,10 +1,79 @@
-const BLOCKED_TAGS_RE =
-  /<\s*(script|foreignObject|iframe|object|embed|applet|meta|link|base|form|input|textarea|button)\b[^>]*>[\s\S]*?<\/\s*\1\s*>|<\s*(script|foreignObject|iframe|object|embed|applet|meta|link|base|form|input|textarea|button)\b[^>]*\/?>/gi;
+import DOMPurify from 'isomorphic-dompurify';
 
-const EVENT_HANDLER_ATTR_RE = /\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
-const UNSAFE_URL_ATTR_RE =
-  /\s+(?:xlink:)?(?:href|src|action|formaction)\s*=\s*(?:"\s*(?:javascript:|data:text\/html|vbscript:|https?:|\/\/)[^"]*"|'\s*(?:javascript:|data:text\/html|vbscript:|https?:|\/\/)[^']*')/gi;
-const CSS_EXPRESSION_RE = /(?:javascript:|expression\s*\(|@import|url\s*\(\s*["']?\s*(?:javascript:|https?:|\/\/))/gi;
+const SAFE_ANIMATE_ATTRS = new Set([
+  'stroke',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'stroke-opacity',
+  'stroke-width',
+  'r',
+  'rx',
+  'ry',
+  'width',
+  'height',
+  'opacity',
+  'fill',
+  'fill-opacity',
+  'x',
+  'y',
+  'x1',
+  'y1',
+  'x2',
+  'y2',
+  'cx',
+  'cy',
+  'd',
+  'transform',
+]);
+
+let hooksRegistered = false;
+
+function ensureSvgSanitizerHooks(): void {
+  if (hooksRegistered || typeof DOMPurify?.addHook !== 'function') return;
+  hooksRegistered = true;
+
+  DOMPurify.addHook('uponSanitizeAttribute', (node, data) => {
+    const attrName = String(data.attrName || '').toLowerCase();
+    const attrVal = String(data.attrValue || '').trim();
+    const tagName = String((node as Element)?.tagName || '').toLowerCase();
+
+    // Reject all event-handler attributes regardless of tag
+    if (attrName.startsWith('on')) {
+      data.keepAttr = false;
+      return;
+    }
+
+    // Reject dangerous URI schemes anywhere in URL-bearing attributes
+    if (
+      attrName === 'href' ||
+      attrName === 'xlink:href' ||
+      attrName === 'src' ||
+      attrName === 'action' ||
+      attrName === 'formaction' ||
+      attrName === 'to' ||
+      attrName === 'from' ||
+      attrName === 'values'
+    ) {
+      if (/(?:javascript|vbscript|data\s*:\s*text\/html)/i.test(attrVal)) {
+        data.keepAttr = false;
+        return;
+      }
+      if ((attrName === 'href' || attrName === 'xlink:href') && !/^#[a-zA-Z0-9_-]+$/.test(attrVal)) {
+        // Only local fragment IDs like href="#arrow" are allowed inside SVGs (e.g., <use>, <mpath>)
+        data.keepAttr = false;
+        return;
+      }
+    }
+
+    // Prevent SMIL animations from mutating href or event/script targets
+    if ((tagName === 'animate' || tagName === 'animatemotion') && attrName === 'attributename') {
+      if (!SAFE_ANIMATE_ATTRS.has(attrVal.toLowerCase())) {
+        data.keepAttr = false;
+        return;
+      }
+    }
+  });
+}
 
 export function escapeXmlText(raw: string): string {
   return String(raw || '')
@@ -26,54 +95,75 @@ export function sanitizeHexOrCssColor(raw: string, fallback = '#2563EB'): string
 }
 
 /**
- * Strips executable scripts, event handlers, foreignObject/HTML injection vectors,
- * and external network references from SVG markup before dangerouslySetInnerHTML or download.
+ * Sanitizes untrusted or AI-generated SVG markup using DOMPurify (strict SVG profile)
+ * before dangerouslySetInnerHTML or download, eliminating regex bypasses.
  */
 export function sanitizeSvgMarkup(rawSvg: string): string {
   if (!rawSvg || typeof rawSvg !== 'string') return '';
+  ensureSvgSanitizerHooks();
 
-  let cleaned = rawSvg
+  const stripped = rawSvg
     .replace(/^\uFEFF/, '')
     .replace(/<\?xml[\s\S]*?\?>/gi, '')
     .replace(/<!DOCTYPE[\s\S]*?>/gi, '');
 
-  // Extract first <svg ...>...</svg> block if wrapped in prose or markdown fences
-  const svgMatch = cleaned.match(/<svg[\s\S]*?<\/svg>/i);
+  const svgMatch = stripped.match(/<svg\b[\s\S]*?<\/svg>/i);
   if (!svgMatch) {
     return '';
   }
-  cleaned = svgMatch[0];
 
-  // Remove blocked tags iteratively to prevent nested tag bypass
-  let previous = '';
-  while (cleaned !== previous) {
-    previous = cleaned;
-    cleaned = cleaned.replace(BLOCKED_TAGS_RE, '');
-  }
+  const sanitized = DOMPurify.sanitize(svgMatch[0], {
+    USE_PROFILES: { svg: true, svgFilters: true },
+    ADD_TAGS: ['animate', 'animateMotion', 'mpath'],
+    ADD_ATTR: [
+      'attributeName',
+      'dur',
+      'repeatCount',
+      'begin',
+      'end',
+      'from',
+      'to',
+      'values',
+      'keyTimes',
+      'calcMode',
+      'path',
+      'rotate',
+      'markerWidth',
+      'markerHeight',
+      'refX',
+      'refY',
+      'orient',
+      'marker-end',
+      'marker-start',
+      'stroke-dasharray',
+      'stroke-dashoffset',
+      'dominant-baseline',
+      'text-anchor',
+    ],
+    FORBID_TAGS: [
+      'script',
+      'style',
+      'foreignObject',
+      'iframe',
+      'object',
+      'embed',
+      'applet',
+      'meta',
+      'link',
+      'base',
+      'form',
+      'input',
+      'textarea',
+      'button',
+      'a',
+      'set',
+      'image',
+      'feImage',
+    ],
+    FORBID_ATTR: ['style'],
+  });
 
-  // Strip inline event handlers & dangerous protocols/external refs
-  cleaned = cleaned
-    .replace(EVENT_HANDLER_ATTR_RE, '')
-    .replace(UNSAFE_URL_ATTR_RE, '')
-    .replace(/<use\b[^>]*>/gi, (tag) => {
-      // Only allow local fragment references like href="#arrow"
-      if (/\b(?:xlink:)?href\s*=\s*["']#[a-zA-Z0-9_-]+["']/i.test(tag)) {
-        return tag;
-      }
-      return '';
-    })
-    .replace(/<style\b[^>]*>([\s\S]*?)<\/style>/gi, (_m, cssBody) => {
-      const safeCss = String(cssBody || '').replace(CSS_EXPRESSION_RE, 'none');
-      return `<style>${safeCss}</style>`;
-    })
-    .replace(/style\s*=\s*"([^"]*)"/gi, (_m, styleBody) => {
-      const safeStyle = String(styleBody || '').replace(CSS_EXPRESSION_RE, 'none');
-      return `style="${safeStyle}"`;
-    })
-    .replace(/style\s*=\s*'([^']*)'/gi, (_m, styleBody) => {
-      const safeStyle = String(styleBody || '').replace(CSS_EXPRESSION_RE, 'none');
-      return `style='${safeStyle}'`;
-    });
-
-  return cleaned.trim();
+  const clean = String(sanitized || '').trim();
+  if (!/^<svg\b/i.test(clean)) return '';
+  return clean;
 }

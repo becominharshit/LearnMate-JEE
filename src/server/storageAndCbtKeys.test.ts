@@ -5,7 +5,7 @@ import path from 'path';
 import { isOwnerStoragePath } from './routes/storageRoutes';
 import { CURATED_PACK_KEYS, stripQuestionAnswerKeys } from './data/authoritativeAnswerKeys';
 import { gradeCbtAttemptOnServer } from './coreStudyEngine';
-import { CBT_MOCK_QUESTIONS } from '../data/jeeInitialContent';
+import { CBT_MOCK_QUESTIONS } from './data/examQuestionBanks';
 
 test('isOwnerStoragePath strictly isolates storage paths to authenticated UID directory', () => {
   assert.equal(isOwnerStoragePath('user_123', 'users/user_123/materials/notes.pdf'), true);

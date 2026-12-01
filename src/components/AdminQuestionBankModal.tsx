@@ -1,10 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { X, Database, BookOpen, CheckCircle2, AlertTriangle, Flag } from 'lucide-react';
 import { EXPANDED_NTA_58_CHAPTERS } from '../data/expandedNta58Chapters';
-import { CBT_MOCK_QUESTIONS, JEE_ADVANCED_PAPER_QUESTIONS } from '../data/jeeInitialContent';
+import { CBTQuestion } from '../utils/jeeEngine';
+import { fetchAllStrippedPyqQuestions } from '../services/pyqBankClient';
 import { reportQuestionIssueOnServer } from '../services/workspaceService';
-
-const CORE_PYQ_POOL = [...CBT_MOCK_QUESTIONS, ...JEE_ADVANCED_PAPER_QUESTIONS];
 
 export interface AdminQuestionBankModalProps {
   isOpen: boolean;
@@ -15,22 +14,36 @@ export const AdminQuestionBankModal: React.FC<AdminQuestionBankModalProps> = ({
   isOpen,
   onClose,
 }) => {
+  const [pool, setPool] = useState<CBTQuestion[]>([]);
   const [subjectFilter, setSubjectFilter] = useState<'All' | 'Physics' | 'Chemistry' | 'Mathematics'>('All');
-  const [reportQId, setReportQId] = useState(CORE_PYQ_POOL[0]?.id || 'q-1');
+  const [reportQId, setReportQId] = useState('q1');
   const [reportType, setReportType] = useState<
     'wrong_answer_key' | 'typo_or_latex' | 'missing_diagram' | 'provenance_mismatch' | 'other'
   >('wrong_answer_key');
   const [reportDetails, setReportDetails] = useState('');
   const [reportStatus, setReportStatus] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!isOpen || pool.length > 0) return;
+    let active = true;
+    void fetchAllStrippedPyqQuestions().then((items) => {
+      if (!active || items.length === 0) return;
+      setPool(items);
+      setReportQId((prev) => (prev === 'q1' && items[0]?.id ? items[0].id : prev));
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, pool.length]);
+
   const provenanceCounts = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (const q of CORE_PYQ_POOL) {
+    for (const q of pool) {
       const p = q.provenanceType || 'RECONSTRUCTED_WITH_SOURCE';
       counts[p] = (counts[p] || 0) + 1;
     }
     return counts;
-  }, []);
+  }, [pool]);
 
   if (!isOpen) return null;
 
@@ -53,7 +66,8 @@ export const AdminQuestionBankModal: React.FC<AdminQuestionBankModalProps> = ({
     if (!res.ok) {
       setReportStatus(`[${res.error.errorCode}] ${res.error.message}`);
     } else {
-      setReportStatus(`Issue logged for review (${res.data?.issueId || 'recorded'}).`);
+      const reportId = res.data?.report?.reportId || 'recorded';
+      setReportStatus(`Issue logged for review (${reportId}).`);
       setReportDetails('');
     }
   };
@@ -74,7 +88,7 @@ export const AdminQuestionBankModal: React.FC<AdminQuestionBankModalProps> = ({
                 NTA Syllabus &amp; PYQ Bank Inspector
               </h2>
               <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
-                <span className="tabular-nums font-medium">{EXPANDED_NTA_58_CHAPTERS.length}</span> Chapters · <span className="tabular-nums font-medium">{CORE_PYQ_POOL.length}</span> Curated Items · 2027 Paper 1 Spec
+                <span className="tabular-nums font-medium">{EXPANDED_NTA_58_CHAPTERS.length}</span> Chapters · <span className="tabular-nums font-medium">{pool.length}</span> Curated Items · 2027 Paper 1 Spec
               </p>
             </div>
           </div>
@@ -170,7 +184,7 @@ export const AdminQuestionBankModal: React.FC<AdminQuestionBankModalProps> = ({
                 aria-label="Select question ID"
                 className="px-3 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#111827] text-[#0F172A] dark:text-[#F8FAFC]"
               >
-                {CORE_PYQ_POOL.slice(0, 25).map((q) => (
+                {pool.slice(0, 25).map((q) => (
                   <option key={q.id} value={q.id}>
                     {q.id} — {q.subject}: {q.chapter}
                   </option>

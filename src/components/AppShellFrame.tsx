@@ -61,6 +61,12 @@ export interface AppShellFrameProps {
   userInitial: string;
   onStartCBTMock: (mode: ExamTrack) => void;
   toastMessage: string | null;
+  emailVerificationBanner?: {
+    email?: string | null;
+    onResend: () => Promise<void>;
+    onRefresh: () => Promise<void>;
+    onDismiss: () => void;
+  } | null;
   companionSlot?: React.ReactNode;
   mobileCompanionSlot?: React.ReactNode;
 }
@@ -99,6 +105,7 @@ export const AppShellFrame: React.FC<AppShellFrameProps> = ({
   userInitial,
   onStartCBTMock,
   toastMessage,
+  emailVerificationBanner,
   companionSlot,
   mobileCompanionSlot,
 }) => {
@@ -532,7 +539,45 @@ export const AppShellFrame: React.FC<AppShellFrameProps> = ({
           </div>
         </aside>
 
-        <main className="flex-1 min-w-0 w-full pb-20 lg:pb-10">{children}</main>
+        <main className="flex-1 min-w-0 w-full pb-20 lg:pb-10">
+          {emailVerificationBanner && (
+            <div className="w-full px-4 sm:px-6 lg:px-10 xl:px-12 pt-4">
+              <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+                <div>
+                  <span className="font-semibold">Verify your email for cloud sync:</span>{' '}
+                  <span>
+                    A verification link was sent to <strong>{emailVerificationBanner.email || 'your email'}</strong>. Until verified, progress stays local on this device.
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void emailVerificationBanner.onResend()}
+                    className="px-3 py-1.5 rounded-lg bg-white dark:bg-[#111827] border border-amber-500/40 font-semibold hover:bg-amber-50 dark:hover:bg-[#1E293B] cursor-pointer transition-colors"
+                  >
+                    Resend Email
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void emailVerificationBanner.onRefresh()}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold cursor-pointer transition-colors"
+                  >
+                    I Verified · Refresh
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss verification notice"
+                    onClick={emailVerificationBanner.onDismiss}
+                    className="p-1 rounded-lg hover:bg-amber-500/20 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+          {children}
+        </main>
       </div>
 
       {/* MOBILE & TABLET (<1024px) 5-TAB BOTTOM BAR */}
@@ -577,9 +622,19 @@ export const AppShellFrame: React.FC<AppShellFrameProps> = ({
           role="dialog"
           aria-modal="true"
           aria-label="Global Search"
+          onClick={() => onSetSearchModalOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              onSetSearchModalOpen(false);
+            }
+          }}
           className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-start justify-center pt-20 p-4"
         >
-          <div className="bg-white dark:bg-[#111827] rounded-2xl border border-[#E2E8F0] dark:border-white/[0.08] shadow-2xl w-full max-w-xl overflow-hidden text-[#0F172A] dark:text-[#F8FAFC]">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-[#111827] rounded-2xl border border-[#E2E8F0] dark:border-white/[0.08] shadow-2xl w-full max-w-xl overflow-hidden text-[#0F172A] dark:text-[#F8FAFC]"
+          >
             <div className="p-4 border-b border-zinc-200 dark:border-white/[0.07] flex items-center gap-3">
               <Search className="w-4 h-4 text-zinc-400" />
               <input
@@ -587,10 +642,18 @@ export const AppShellFrame: React.FC<AppShellFrameProps> = ({
                 autoFocus
                 value={globalSearchQuery}
                 onChange={(e) => onSetGlobalSearchQuery(e.target.value)}
-                placeholder="Jump to materials, calculator, Voice Tutor, or CBT..."
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    onSetSearchModalOpen(false);
+                  }
+                }}
+                placeholder="Jump to materials, notes content, calculator, Voice Tutor, or CBT..."
                 className="flex-1 text-sm font-medium focus:outline-none bg-transparent placeholder:text-zinc-400"
               />
               <button
+                type="button"
+                aria-label="Close Search"
                 onClick={() => onSetSearchModalOpen(false)}
                 className="p-1 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-[#fafafa] cursor-pointer"
               >
@@ -598,58 +661,97 @@ export const AppShellFrame: React.FC<AppShellFrameProps> = ({
               </button>
             </div>
             <div className="p-2.5 max-h-80 overflow-y-auto space-y-1 text-xs">
-              {[
-                ...materials.map((m) => ({
-                  label: `${m.title} · ${m.subject}`,
-                  action: () => {
-                    onSelectMaterial(m);
-                    onSelectTab('Study');
-                    onSelectStudySubTab('Chapter Notes');
+              {(() => {
+                const q = globalSearchQuery.trim().toLowerCase();
+                const allItems = [
+                  ...materials.map((m) => {
+                    const summaryLower = (m.contentSummary || '').toLowerCase();
+                    const matchIdx = q ? summaryLower.indexOf(q) : -1;
+                    const snippet =
+                      matchIdx >= 0
+                        ? `…${(m.contentSummary || '')
+                            .slice(Math.max(0, matchIdx - 24), matchIdx + 64)
+                            .replace(/\s+/g, ' ')
+                            .trim()}…`
+                        : m.chapter;
+                    return {
+                      label: `${m.title} · ${m.subject}`,
+                      subtitle: snippet,
+                      searchable: `${m.title} ${m.subject} ${m.chapter} ${m.contentSummary || ''}`.toLowerCase(),
+                      action: () => {
+                        onSelectMaterial(m);
+                        onSelectTab('Study');
+                        onSelectStudySubTab('Chapter Notes');
+                      },
+                    };
+                  }),
+                  {
+                    label: 'Upload Material (PDF, Photo, YouTube)',
+                    subtitle: 'Import notes, lecture transcripts, or handwritten scans',
+                    searchable: 'upload material pdf photo ocr youtube google drive',
+                    action: () => onOpenAddMaterial(),
                   },
-                })),
-                {
-                  label: 'Upload Material (PDF, Photo, YouTube)',
-                  action: () => onOpenAddMaterial(),
-                },
-                {
-                  label: 'Live Voice Tutor',
-                  action: () => onOpenVoiceTutor(),
-                },
-                {
-                  label: 'Graphing & Scientific Calculator',
-                  action: () => onOpenStudyTools(),
-                },
-                {
-                  label: '75-Q JEE Main CBT Mock',
-                  action: () => onStartCBTMock('JEE Main'),
-                },
-                {
-                  label: 'JEE Advanced CBT Mock',
-                  action: () => onStartCBTMock('JEE Advanced'),
-                },
-                {
-                  label: 'Revise · Formula Book & Flashcards',
-                  action: () => onSelectTab('Revise'),
-                },
-              ]
-                .filter(
-                  (item) =>
-                    !globalSearchQuery.trim() ||
-                    item.label.toLowerCase().includes(globalSearchQuery.toLowerCase())
-                )
-                .map((item, i) => (
+                  {
+                    label: 'Live Voice Tutor',
+                    subtitle: 'Bilingual Hinglish / Hindi / English IIT faculty mentor',
+                    searchable: 'live voice tutor speak mentor doubt',
+                    action: () => onOpenVoiceTutor(),
+                  },
+                  {
+                    label: 'Graphing & Scientific Calculator',
+                    subtitle: 'Plot functions, units, combinatorics, matrices & statistics',
+                    searchable: 'graphing scientific calculator tools units statistics formulas',
+                    action: () => onOpenStudyTools(),
+                  },
+                  {
+                    label: '75-Q JEE Main CBT Mock',
+                    subtitle: 'Full NTA computer-based mock exam (+4/-1)',
+                    searchable: '75-q jee main cbt mock test practice exam',
+                    action: () => onStartCBTMock('JEE Main'),
+                  },
+                  {
+                    label: 'JEE Advanced CBT Mock',
+                    subtitle: 'Multi-correct, numerical, and matrix match mock',
+                    searchable: 'jee advanced cbt mock test practice exam',
+                    action: () => onStartCBTMock('JEE Advanced'),
+                  },
+                  {
+                    label: 'Revise · Formula Book & Flashcards',
+                    subtitle: 'Mind maps, handwritten notes, sticky notes, SM-2 cards',
+                    searchable: 'revise formula book flashcards mind map sticky notes summary',
+                    action: () => onSelectTab('Revise'),
+                  },
+                ];
+                const filtered = allItems.filter((item) => !q || item.searchable.includes(q));
+                if (filtered.length === 0) {
+                  return (
+                    <div className="p-4 text-center text-[#475569] dark:text-[#94A3B8]">
+                      No matches for &ldquo;{globalSearchQuery}&rdquo;. Try a chapter, formula keyword, or tool name.
+                    </div>
+                  );
+                }
+                return filtered.map((item, i) => (
                   <button
                     key={i}
+                    type="button"
                     onClick={() => {
                       item.action();
                       onSetSearchModalOpen(false);
                     }}
-                    className="w-full p-2.5 rounded-lg hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B] text-left font-medium flex items-center justify-between cursor-pointer transition-colors duration-150"
+                    className="w-full p-2.5 rounded-lg hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B] text-left font-medium flex items-center justify-between gap-3 cursor-pointer transition-colors duration-150"
                   >
-                    <span>{item.label}</span>
-                    <span className="text-[#475569] dark:text-[#94A3B8]">→</span>
+                    <div className="min-w-0">
+                      <div className="truncate">{item.label}</div>
+                      {item.subtitle && (
+                        <div className="text-[11px] font-normal text-[#475569] dark:text-[#94A3B8] truncate">
+                          {item.subtitle}
+                        </div>
+                      )}
+                    </div>
+                    <span className="text-[#475569] dark:text-[#94A3B8] shrink-0">→</span>
                   </button>
-                ))}
+                ));
+              })()}
             </div>
           </div>
         </div>

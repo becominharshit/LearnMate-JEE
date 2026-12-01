@@ -1,9 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { X, ShieldCheck, Server, Sparkles, AlertTriangle, Receipt, Building2, CheckCircle2, Check } from 'lucide-react';
 import { apiFetchWithAuth, fetchBillingInvoices } from '../services/workspaceService';
+import { COMMERCIAL_PLANS_CATALOG } from '../config/billingCatalog';
 
 export interface AdminCommercialConsoleModalProps {
   isOpen: boolean;
+  isSignedIn?: boolean;
   subscriptionTier: 'free' | 'pro' | 'institute';
   subscriptionStatus: string;
   paymentsConfigured: boolean;
@@ -18,6 +20,7 @@ export const AdminCommercialConsoleModal: React.FC<
   AdminCommercialConsoleModalProps
 > = ({
   isOpen,
+  isSignedIn = false,
   subscriptionTier,
   subscriptionStatus,
   paymentsConfigured,
@@ -27,6 +30,9 @@ export const AdminCommercialConsoleModal: React.FC<
   onStartCheckout,
   onClose,
 }) => {
+  const freePlan = COMMERCIAL_PLANS_CATALOG.find((p) => p.planId === 'free')!;
+  const proPlan = COMMERCIAL_PLANS_CATALOG.find((p) => p.planId === 'pro_aspirant')!;
+  const institutePlan = COMMERCIAL_PLANS_CATALOG.find((p) => p.planId === 'institute_cohort')!;
   const [submittingPlan, setSubmittingPlan] = useState<'pro_aspirant' | 'institute_cohort' | null>(null);
   const [waitlistJoined, setWaitlistJoined] = useState<Record<string, boolean>>({});
   const [waitlistBanner, setWaitlistBanner] = useState<string | null>(null);
@@ -65,7 +71,10 @@ export const AdminCommercialConsoleModal: React.FC<
         setWaitlistJoined((prev) => ({ ...prev, [planId]: true }));
         setWaitlistBanner(
           res.ok
-            ? 'You are on the LearnMate Pro Early Access waitlist! We will notify you as soon as online plans launch.'
+            ? res.data?.message ||
+              'You are on the LearnMate Pro Early Access waitlist! We will notify you as soon as online plans launch.'
+            : isSignedIn
+            ? 'Waitlist server is temporarily unavailable — your priority interest has been saved on this device.'
             : 'Early Access interest recorded locally — sign in with Google or Email to reserve priority launch pricing.'
         );
         return;
@@ -168,16 +177,15 @@ export const AdminCommercialConsoleModal: React.FC<
           <div className="p-5 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] space-y-3 flex flex-col justify-between">
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-sm">Free Aspirant</span>
+                <span className="font-semibold text-sm">{freePlan.name}</span>
                 <span className="tabular-nums font-bold text-base text-[#0F172A] dark:text-[#F8FAFC]">
-                  ₹0
+                  ₹{freePlan.monthlyPriceInr}
                 </span>
               </div>
               <ul className="space-y-2 text-slate-600 dark:text-slate-300">
-                <li>· 20 AI Tutor queries / day</li>
-                <li>· Official PYQ Bank &amp; Notes</li>
-                <li>· 2 Full CBT Mock Tests / mo</li>
-                <li>· Local Storage &amp; Mistake Book</li>
+                {freePlan.highlights.map((h) => (
+                  <li key={h}>· {h}</li>
+                ))}
               </ul>
             </div>
             <div className="pt-3 border-t border-[#E2E8F0] dark:border-white/[0.08] text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
@@ -189,17 +197,18 @@ export const AdminCommercialConsoleModal: React.FC<
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-sm text-[#0F172A] dark:text-[#F8FAFC]">
-                  Pro Aspirant
+                  {proPlan.name}
                 </span>
                 <span className="tabular-nums font-bold text-base text-[#2563EB] dark:text-blue-400">
-                  {billingCycle === 'annual' ? '₹2,999 / yr' : '₹499 / mo'}
+                  {billingCycle === 'annual'
+                    ? `₹${proPlan.annualPriceInr.toLocaleString('en-IN')} / yr`
+                    : `₹${proPlan.monthlyPriceInr} / mo`}
                 </span>
               </div>
               <ul className="space-y-2 text-slate-700 dark:text-slate-200 font-medium">
-                <li>· 250 AI Tutor queries / day · 60+ pg PDFs</li>
-                <li>· Unlimited Proctored CBT Mocks</li>
-                <li>· Live Voice AI Tutor</li>
-                <li>· 2D Vector Diagram &amp; 3D WebGL Lab</li>
+                {proPlan.highlights.map((h) => (
+                  <li key={h}>· {h}</li>
+                ))}
               </ul>
             </div>
             {subscriptionTier === 'pro' ? (
@@ -246,16 +255,18 @@ export const AdminCommercialConsoleModal: React.FC<
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-sm flex items-center gap-1.5">
                   <Building2 className="w-4 h-4 text-[#7C3AED] dark:text-violet-400" />
-                  Institute Seat
+                  {institutePlan.name}
                 </span>
                 <span className="tabular-nums font-bold text-base text-[#0F172A] dark:text-[#F8FAFC]">
-                  {billingCycle === 'annual' ? '₹14,999 / yr' : '₹1,999 / mo'}
+                  {billingCycle === 'annual'
+                    ? `₹${institutePlan.annualPriceInr.toLocaleString('en-IN')} / yr`
+                    : `₹${institutePlan.monthlyPriceInr.toLocaleString('en-IN')} / mo`}
                 </span>
               </div>
               <ul className="space-y-2 text-slate-600 dark:text-slate-300">
-                <li>· 1,000 AI queries / day per seat</li>
-                <li>· Multi-batch analytics &amp; shared banks</li>
-                <li>· Priority ingestion queue &amp; exports</li>
+                {institutePlan.highlights.map((h) => (
+                  <li key={h}>· {h}</li>
+                ))}
               </ul>
             </div>
             {subscriptionTier === 'institute' ? (

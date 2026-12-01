@@ -57,11 +57,13 @@ export const SpacedRepetitionHub: React.FC<SpacedRepetitionHubProps> = ({
   const [subMode, setSubMode] = useState<'neuronz_queue' | 'mistake_book'>(
     allMistakes.length > 0 && dueCards.length === 0 ? 'mistake_book' : 'neuronz_queue'
   );
-  const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [reviewedSessionIds, setReviewedSessionIds] = useState<string[]>([]);
   const [isFlipped, setIsFlipped] = useState<boolean>(false);
   const [localReviewedCount, setLocalReviewedCount] = useState<number>(0);
   const reviewedTodayCount = controlledReviewedCount ?? localReviewedCount;
-  const activeCard = dueCards[activeIndex % Math.max(1, dueCards.length)] || null;
+  const sessionDueCards = dueCards.filter((card) => !reviewedSessionIds.includes(card.id));
+  const activeCard = sessionDueCards[0] || null;
+  const completedInSession = dueCards.length - sessionDueCards.length;
 
   const handleUpdateCard = onUpdateSM2Card || onUpdateCardSchedule;
   const handleAddCard = onAddSM2Card || onAddCustomSM2Card;
@@ -96,7 +98,9 @@ export const SpacedRepetitionHub: React.FC<SpacedRepetitionHubProps> = ({
     } else {
       setLocalReviewedCount((c) => c + 1);
     }
-    setActiveIndex((idx) => (idx + 1) % Math.max(1, dueCards.length));
+    setReviewedSessionIds((prev) =>
+      prev.includes(activeCard.id) ? prev : [...prev, activeCard.id]
+    );
   };
 
   return (
@@ -178,7 +182,7 @@ export const SpacedRepetitionHub: React.FC<SpacedRepetitionHubProps> = ({
               </span>
             </div>
             <span className="tabular-nums text-[#475569] dark:text-[#94A3B8]">
-              {(activeIndex % dueCards.length) + 1} / {dueCards.length}
+              {completedInSession + 1} / {dueCards.length}
             </span>
           </div>
 
@@ -238,6 +242,35 @@ export const SpacedRepetitionHub: React.FC<SpacedRepetitionHubProps> = ({
                 </button>
               );
             })}
+          </div>
+        </div>
+      ) : dueCards.length > 0 && sessionDueCards.length === 0 ? (
+        <div className="p-10 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] text-center space-y-3">
+          <Sparkles className="w-6 h-6 text-[#00A86B] mx-auto" />
+          <div className="text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+            Recall Session Complete ({dueCards.length} cards reviewed)
+          </div>
+          <p className="text-xs text-[#475569] dark:text-[#94A3B8] max-w-sm mx-auto">
+            All due flashcards in this session have been scheduled with SM-2 intervals.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setReviewedSessionIds([]);
+                setIsFlipped(false);
+              }}
+              className="px-3.5 py-1.5 rounded-lg btn-brand text-xs font-semibold cursor-pointer"
+            >
+              Review Queue Again
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubMode('mistake_book')}
+              className="text-xs font-semibold text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
+            >
+              Open Mistake Book →
+            </button>
           </div>
         </div>
       ) : (

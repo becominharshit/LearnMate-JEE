@@ -105,7 +105,12 @@ export function getConfiguredAllowedOrigins(env: NodeJS.ProcessEnv = process.env
     const norm = normalizeOriginUrl(item);
     if (norm) configured.add(norm);
   }
-  for (const candidate of [env.RENDER_EXTERNAL_URL, env.APP_URL, env.SHARED_APP_URL]) {
+  for (const candidate of [
+    env.RENDER_EXTERNAL_URL,
+    env.APP_PUBLIC_URL,
+    env.APP_URL,
+    env.SHARED_APP_URL,
+  ]) {
     const norm = normalizeOriginUrl(candidate);
     if (norm) {
       configured.add(norm);
@@ -139,20 +144,13 @@ export function isOriginAllowed(
 
   if (configuredOrigins.includes(parsed.origin)) return true;
 
-  // Same-origin request check against request Host / X-Forwarded-Host
+  // Same-origin check strictly against request Host (never trust spoofable X-Forwarded-Host)
   if (requestHeaders) {
-    const trustProxyHeaders =
-      env.TRUST_PROXY === 'true' || env.RENDER === 'true' || Boolean(env.K_SERVICE);
-    const forwardedHost = trustProxyHeaders
-      ? String(requestHeaders['x-forwarded-host'] || '')
-          .split(',')[0]
-          .trim()
-      : '';
     const directHost = String(requestHeaders.host || '')
       .split(',')[0]
-      .trim();
-    const effectiveHost = (forwardedHost || directHost).toLowerCase();
-    if (effectiveHost && parsed.host.toLowerCase() === effectiveHost) {
+      .trim()
+      .toLowerCase();
+    if (directHost && parsed.host.toLowerCase() === directHost) {
       return true;
     }
   }
@@ -227,12 +225,12 @@ export function createHelmetMiddleware() {
         objectSrc: ["'none'"],
         baseUri: ["'self'"],
         formAction: ["'self'"],
-        frameAncestors: ["'self'", 'https://aistudio.google.com', 'https://*.google.com'],
+        frameAncestors: ["'none'"],
       },
     },
     crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
     crossOriginEmbedderPolicy: false,
-    frameguard: false,
+    frameguard: { action: 'deny' },
   });
 }
 

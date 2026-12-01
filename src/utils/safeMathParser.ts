@@ -526,7 +526,7 @@ export function evaluateMathDetailed(
 
   try {
     const result = evalAstNode(parsed.ast, vars, angleMode);
-    if (typeof result !== 'number' || !Number.isFinite(result) || Math.abs(result) > 1e12) {
+    if (typeof result !== 'number' || !Number.isFinite(result)) {
       return { value: null };
     }
     return { value: result };

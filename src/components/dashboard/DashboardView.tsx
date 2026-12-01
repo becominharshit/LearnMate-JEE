@@ -33,6 +33,7 @@ export interface DashboardViewProps {
   onOpenAddMaterial: (tab: 'pdf' | 'photo' | 'youtube' | 'text' | 'drive') => void;
   onOpenStudyTools: () => void;
   onOpenCustomTestGenerator?: () => void;
+  onStartTaskFocus?: (task: StudyTaskItem) => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = (props) => {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Plus,
   Bookmark,
@@ -17,22 +17,21 @@ import {
   Delete,
   Camera,
   Trash2,
+  Loader2,
 } from 'lucide-react';
 import {
   MindMapNodeItem,
   OFFICIAL_PAPERS_LIST,
-  CBT_MOCK_QUESTIONS,
-  JEE_ADVANCED_PAPER_QUESTIONS,
-  NEET_UG_PAPER_QUESTIONS,
-  BITSAT_PAPER_QUESTIONS,
   MaterialStudyBundle,
   StickyNoteData,
   FormulaCardEntry,
 } from '../data/jeeInitialContent';
+import { fetchStrippedPyqPack } from '../services/pyqBankClient';
 import {
   CBTQuestion,
   CBTQuestionResponse,
   CBTMockSummary,
+  canonicalizeNtaChapter,
   ConvertedTestRecord,
   QuestionAttemptDetail,
   ErrorRootCauseTag,
@@ -187,10 +186,52 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
     repetition: 0,
   });
 
-  // Custom Sticky Notes added by student
-  const [customStickyNotes, setCustomStickyNotes] = useState<StickyNoteData[]>([]);
+  // Dark mode observer for adaptive handwritten ink contrast
+  const [isDarkMode, setIsDarkMode] = useState<boolean>(() =>
+    typeof document !== 'undefined' && document.documentElement.classList.contains('dark')
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const obs = new MutationObserver(() => {
+      setIsDarkMode(document.documentElement.classList.contains('dark'));
+    });
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    return () => obs.disconnect();
+  }, []);
+
+  const effectiveInkColor = isDarkMode
+    ? inkColor === '#1D4ED8'
+      ? '#93C5FD'
+      : inkColor === '#047857'
+      ? '#6EE7B7'
+      : '#E2E8F0'
+    : inkColor;
+
+  // Custom Sticky Notes added by student (persisted per-user + supports color/edit/delete)
+  const [customStickyNotes, setCustomStickyNotes] = useState<StickyNoteData[]>(() => {
+    try {
+      const raw = localStorage.getItem(getUserScopedStorageKey('custom_sticky_notes'));
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
   const [newStickyTitle, setNewStickyTitle] = useState('');
   const [newStickyBody, setNewStickyBody] = useState('');
+  const [newStickyColor, setNewStickyColor] = useState<'amber' | 'indigo' | 'emerald'>('amber');
+  const [editingStickyId, setEditingStickyId] = useState<string | null>(null);
+  const [editStickyTitle, setEditStickyTitle] = useState('');
+  const [editStickyBody, setEditStickyBody] = useState('');
+
+  // "+ New Flashcard" state inside Flashcards sub-tab
+  const [showNewFlashcardForm, setShowNewFlashcardForm] = useState(false);
+  const [newFcFront, setNewFcFront] = useState('');
+  const [newFcBack, setNewFcBack] = useState('');
+
+  // Formula Book subject + chapter filters
+  const [formulaSubjectFilter, setFormulaSubjectFilter] = useState<
+    'All' | 'Physics' | 'Chemistry' | 'Mathematics'
+  >('All');
 
   // Dynamic Formula Book state (All Uploaded Materials + Custom Student Formulas)
   const [customFormulas, setCustomFormulas] = useState<FormulaCardEntry[]>(() => {
@@ -293,22 +334,51 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
     showToast(`Card scheduled in ${next.label} (Ease ${next.nextEaseFactor.toFixed(2)})`);
   };
 
+  const persistCustomStickyNotes = (next: StickyNoteData[]) => {
+    setCustomStickyNotes(next);
+    try {
+      localStorage.setItem(getUserScopedStorageKey('custom_sticky_notes'), JSON.stringify(next));
+    } catch {
+      // ignore storage quota
+    }
+  };
+
   const handleAddCustomSticky = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newStickyTitle.trim() || !newStickyBody.trim()) return;
-    setCustomStickyNotes((prev) => [
+    const next: StickyNoteData[] = [
       {
         id: `sticky-custom-${Date.now()}`,
         title: newStickyTitle.trim(),
         body: newStickyBody.trim(),
         subject: activeMaterial?.subject || 'Physics',
-        color: 'amber',
+        color: newStickyColor,
       },
-      ...prev,
-    ]);
+      ...customStickyNotes,
+    ];
+    persistCustomStickyNotes(next);
     setNewStickyTitle('');
     setNewStickyBody('');
     showToast('Converted & pinned new Sticky Note!');
+  };
+
+  const handleDeleteCustomSticky = (stickyId: string) => {
+    persistCustomStickyNotes(customStickyNotes.filter((n) => n.id !== stickyId));
+    if (editingStickyId === stickyId) setEditingStickyId(null);
+    showToast('Removed sticky note.');
+  };
+
+  const handleSaveEditedSticky = (stickyId: string) => {
+    if (!editStickyTitle.trim() || !editStickyBody.trim()) return;
+    persistCustomStickyNotes(
+      customStickyNotes.map((n) =>
+        n.id === stickyId
+          ? { ...n, title: editStickyTitle.trim(), body: editStickyBody.trim() }
+          : n
+      )
+    );
+    setEditingStickyId(null);
+    showToast('Updated sticky note.');
   };
 
   const handleAddCustomFormula = (e: React.FormEvent) => {
@@ -349,7 +419,7 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
   const allExtractedFormulas: FormulaCardEntry[] = [
     ...customFormulas,
     ...Object.values(materialBundles).flatMap((b) => b.formulas || []),
-  ];
+  ].filter((f) => formulaSubjectFilter === 'All' || f.subject === formulaSubjectFilter);
 
   const availableFormulaChapters = Array.from(
     new Set(allExtractedFormulas.map((f) => f.chapter))
@@ -908,26 +978,26 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
 
               {/* Realistic Handwritten Notebook Page Sheet */}
               <div
-                className={`rounded-2xl border border-amber-300/80 shadow-md p-8 lg:p-12 min-h-[540px] relative transition-all ${
+                className={`rounded-2xl border border-amber-300/80 dark:border-slate-700 shadow-md p-8 lg:p-12 min-h-[540px] relative transition-all ${
                   paperStyle === 'ruled'
                     ? 'paper-ruled'
                     : paperStyle === 'grid'
                     ? 'paper-grid'
                     : 'paper-plain'
                 } ${HANDWRITING_FONT_MAP[handFont].cssClass}`}
-                style={{ color: inkColor }}
+                style={{ color: effectiveInkColor }}
               >
                 {/* Notebook Red Margin Line */}
-                <div className="hidden sm:block absolute top-0 bottom-0 left-14 w-0.5 bg-rose-400/50 pointer-events-none" />
+                <div className="hidden sm:block absolute top-0 bottom-0 left-14 w-0.5 bg-rose-400/50 dark:bg-rose-400/35 pointer-events-none" />
 
                 <div className="sm:pl-10 space-y-6">
                   {/* Top Notebook Header */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-amber-300/80 pb-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-amber-300/80 dark:border-slate-700 pb-3">
                     <div>
-                      <div className="text-xs font-sans font-extrabold uppercase tracking-wider text-slate-500">
+                      <div className="text-xs font-sans font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                         {activeMaterial.subject} • Handwritten Topper Notebook ({HANDWRITING_FONT_MAP[handFont].label})
                       </div>
-                      <h3 className="text-2xl sm:text-3xl font-bold mt-0.5">
+                      <h3 className="text-2xl sm:text-3xl font-bold mt-0.5 text-[#0F172A] dark:text-[#F8FAFC]">
                         {activeMaterial.chapter} —{' '}
                         {handSourceType === 'chapter_notes'
                           ? 'Complete Lecture Notes'
@@ -938,7 +1008,7 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                           : 'Custom Handwritten Sheet'}
                       </h3>
                     </div>
-                    <div className="px-3 py-1 rounded-xl border border-amber-400/80 bg-amber-50/90 text-xs font-sans font-bold text-amber-900">
+                    <div className="px-3 py-1 rounded-xl border border-amber-400/80 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-950/50 text-xs font-sans font-bold text-amber-900 dark:text-amber-200">
                       Page 1 • Equations &amp; Derivations Verified
                     </div>
                   </div>
@@ -948,21 +1018,23 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                     <div className="space-y-6 text-lg sm:text-xl leading-relaxed">
                       {activeBundle.pages.map((pg) => (
                         <div key={pg.pageNumber} className="space-y-3">
-                          <div className="inline-block px-3 py-0.5 rounded-lg bg-yellow-200/70 text-slate-900 font-bold text-base">
-                            § Page {pg.pageNumber}: {pg.heading}
+                          <div className="inline-block px-3 py-0.5 rounded-lg bg-yellow-200/70 dark:bg-blue-950/60 dark:border dark:border-blue-500/30 text-slate-900 dark:text-blue-200 font-bold text-base">
+                            § Page {pg.pageNumber}: <MathRichText content={pg.heading} inline />
                           </div>
                           {pg.sections.map((sec, sIdx) => (
                             <div key={sIdx} className="space-y-2">
-                              <div className="font-bold text-[#0F172A]">{sec.numberTitle}</div>
+                              <div className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                                <MathRichText content={sec.numberTitle} inline />
+                              </div>
                               {sec.paragraphs?.map((par, pIdx) => (
-                                <div key={pIdx}>
+                                <div key={pIdx} className="text-inherit">
                                   <MathRichText content={par} />
                                 </div>
                               ))}
                               {sec.formulas?.map((form, fIdx) => (
                                 <div
                                   key={fIdx}
-                                  className="p-3.5 rounded-2xl bg-white/80 border border-amber-300/90 shadow-2xs"
+                                  className="p-3.5 rounded-2xl bg-white/85 dark:bg-slate-800/85 border border-amber-300/90 dark:border-slate-700 text-[#0F172A] dark:text-[#F8FAFC] shadow-2xs"
                                 >
                                   <MathRichText content={form} />
                                 </div>
@@ -988,13 +1060,15 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                       {[...customStickyNotes, ...activeBundle.stickyNotes].map((st) => (
                         <div
                           key={st.id}
-                          className="p-5 rounded-2xl bg-amber-50/90 border border-amber-300 shadow-xs space-y-2"
+                          className="p-5 rounded-2xl bg-amber-50/90 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-500/35 shadow-xs space-y-2"
                         >
-                          <div className="text-xs font-sans font-semibold uppercase tracking-wider text-amber-800">
+                          <div className="text-xs font-sans font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300">
                             {st.subject}
                           </div>
-                          <div className="text-xl font-bold text-[#0F172A]">{st.title}</div>
-                          <div className="text-[#334155]">
+                          <div className="text-xl font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+                            {st.title}
+                          </div>
+                          <div className="text-[#334155] dark:text-[#E2E8F0]">
                             <MathRichText content={st.body} />
                           </div>
                         </div>
@@ -1004,8 +1078,8 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
 
                   {handSourceType === 'summary_sheet' && activeBundle && (
                     <div className="space-y-5 text-lg sm:text-xl leading-relaxed">
-                      <div className="p-4 rounded-2xl bg-emerald-50/90 border border-emerald-300">
-                        <div className="text-xs font-sans font-semibold uppercase text-emerald-800 mb-1">
+                      <div className="p-4 rounded-2xl bg-emerald-50/90 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/35 text-[#0F172A] dark:text-[#E2E8F0]">
+                        <div className="text-xs font-sans font-semibold uppercase text-emerald-800 dark:text-emerald-300 mb-1">
                           Executive Chapter Summary
                         </div>
                         <MathRichText content={activeMaterial.contentSummary} />
@@ -1014,11 +1088,11 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                         {activeBundle.formulas.map((fc) => (
                           <div
                             key={fc.id}
-                            className="p-4 rounded-2xl bg-white/90 border border-[#E2E8F0] space-y-1.5"
+                            className="p-4 rounded-2xl bg-white/90 dark:bg-slate-800/85 border border-[#E2E8F0] dark:border-slate-700 space-y-1.5"
                           >
-                            <div className="font-bold text-[#0F172A]">{fc.title}</div>
+                            <div className="font-bold text-[#0F172A] dark:text-[#F8FAFC]">{fc.title}</div>
                             <MathRichText content={fc.formula} />
-                            <div className="text-base text-[#334155]">
+                            <div className="text-base text-[#334155] dark:text-[#CBD5E1]">
                               <MathRichText content={fc.notes} />
                             </div>
                           </div>
@@ -1045,25 +1119,109 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
           {/* ================================================================= */}
           {/* SUB-TAB 3: 3D FLIP FLASHCARDS WITH KATEX & SRS                    */}
           {/* ================================================================= */}
-          {activeSubTab === 'Flashcards' && activeMaterial && activeFlashcard && (
+          {activeSubTab === 'Flashcards' && activeMaterial && activeFlashcard && (() => {
+            const chapterCustomCards = sm2Cards
+              .filter((c) => c.chapter === activeMaterial.chapter)
+              .map((c) => ({
+                id: c.id,
+                title: c.frontPrompt.replace(/^Define & Explain:\s*\*\*(.*)\*\*$/i, '$1'),
+                pageRef: 'Custom SM-2 Card',
+                definition: c.backAnswer,
+                formulaLatex: '',
+                commonTrap: c.rootCauseTag || 'Verify conditions before applying.',
+                example: '',
+              }));
+            const deckCards = [...chapterCustomCards, ...mindMapNodes];
+            const currentDeckCard =
+              deckCards[cardIndex % Math.max(1, deckCards.length)] || activeFlashcard;
+
+            const handleCreateNewFlashcard = (e: React.FormEvent) => {
+              e.preventDefault();
+              if (!newFcFront.trim() || !newFcBack.trim()) return;
+              if (onAddSM2Card) {
+                onAddSM2Card({
+                  chapter: activeMaterial.chapter,
+                  subject: activeMaterial.subject,
+                  frontPrompt: newFcFront.trim(),
+                  backAnswer: newFcBack.trim(),
+                  intervalDays: 1,
+                  repetitionCount: 0,
+                  easeFactor: 2.5,
+                  nextReviewIso: new Date().toISOString(),
+                });
+              }
+              setNewFcFront('');
+              setNewFcBack('');
+              setShowNewFlashcardForm(false);
+              setCardIndex(0);
+              setIsCardFlipped(false);
+              showToast(`Added custom flashcard to ${activeMaterial.chapter} & Recall Queue!`);
+            };
+
+            return (
             <div className="max-w-3xl mx-auto space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="text-xs font-medium text-[#475569] dark:text-[#94A3B8]">
-                  Card <span className="tabular-nums">{(cardIndex % mindMapNodes.length) + 1}/{mindMapNodes.length}</span> ·{' '}
+                  Card <span className="tabular-nums">{(cardIndex % deckCards.length) + 1}/{deckCards.length}</span> ·{' '}
                   <span className="text-[#00A86B] font-semibold tabular-nums">
                     Interval {srsStats.intervalDays}d · Ease {srsStats.easeFactor.toFixed(2)}
                   </span>
                 </div>
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-[#334155] dark:text-[#CBD5E1] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={useHandFontOnCards}
-                    onChange={(e) => setUseHandFontOnCards(e.target.checked)}
-                    className="rounded accent-[#2563EB]"
-                  />
-                  Handwriting ({HANDWRITING_FONT_MAP[handFont].label})
-                </label>
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowNewFlashcardForm((v) => !v)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-[#0F172A] dark:text-[#F8FAFC] text-xs font-semibold cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5 text-[#2563EB]" />
+                    <span>{showNewFlashcardForm ? 'Close' : 'New Flashcard'}</span>
+                  </button>
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-[#334155] dark:text-[#CBD5E1] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={useHandFontOnCards}
+                      onChange={(e) => setUseHandFontOnCards(e.target.checked)}
+                      className="rounded accent-[#2563EB]"
+                    />
+                    Handwriting ({HANDWRITING_FONT_MAP[handFont].label})
+                  </label>
+                </div>
               </div>
+
+              {showNewFlashcardForm && (
+                <form
+                  onSubmit={handleCreateNewFlashcard}
+                  className="p-4 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] space-y-3 text-xs"
+                >
+                  <div className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                    Create Custom SM-2 Flashcard ({activeMaterial.chapter})
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    value={newFcFront}
+                    onChange={(e) => setNewFcFront(e.target.value)}
+                    placeholder="Front prompt (e.g., What is Gauss Law in differential form?)"
+                    className="w-full px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                  <textarea
+                    rows={2}
+                    required
+                    value={newFcBack}
+                    onChange={(e) => setNewFcBack(e.target.value)}
+                    placeholder="Back answer & trap ($\\nabla \\cdot \\vec{E} = \\rho / \\varepsilon_0$)"
+                    className="w-full px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC]"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="submit"
+                      className="px-4 py-1.5 rounded-lg btn-brand font-semibold cursor-pointer"
+                    >
+                      Save Flashcard
+                    </button>
+                  </div>
+                </form>
+              )}
 
               <div
                 onClick={() => setIsCardFlipped((f) => !f)}
@@ -1077,7 +1235,7 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                   <span>
                     {isCardFlipped
                       ? 'Back · Formula & Trap'
-                      : `Front · ${activeFlashcard.pageRef}`}
+                      : `Front · ${currentDeckCard.pageRef}`}
                   </span>
                   <span>Click to flip</span>
                 </div>
@@ -1085,7 +1243,7 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                 {!isCardFlipped ? (
                   <div className="my-auto py-6 text-center space-y-3">
                     <h3 className="text-2xl sm:text-3xl font-semibold tracking-[-0.02em]">
-                      {activeFlashcard.title}
+                      <MathRichText content={currentDeckCard.title} inline />
                     </h3>
                     <p className="text-xs font-sans text-[#64748B] dark:text-[#94A3B8]">
                       Recall the law, formula, and common trap.
@@ -1097,18 +1255,18 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                       <span className="text-[11px] font-sans font-semibold uppercase tracking-[0.06em] text-blue-200 block mb-1">
                         Core Definition
                       </span>
-                      <MathRichText content={activeFlashcard.definition} />
+                      <MathRichText content={currentDeckCard.definition} />
                     </div>
-                    {activeFlashcard.formulaLatex && (
+                    {currentDeckCard.formulaLatex && (
                       <div className="p-3 rounded-xl bg-white/[0.08] border border-white/[0.14]">
-                        <MathRichText content={activeFlashcard.formulaLatex} />
+                        <MathRichText content={currentDeckCard.formulaLatex} />
                       </div>
                     )}
                     <div className="text-amber-300 text-sm sm:text-base">
                       <strong className="font-sans uppercase text-[11px] tracking-[0.06em] mr-1">
                         Trap:
                       </strong>
-                      <MathRichText content={activeFlashcard.commonTrap} inline />
+                      <MathRichText content={currentDeckCard.commonTrap} inline />
                     </div>
                   </div>
                 )}
@@ -1153,10 +1311,11 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                 })}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* ================================================================= */}
-          {/* SUB-TAB 4: STICKY NOTES (KATEX + HANDWRITING TOGGLE)              */}
+          {/* SUB-TAB 4: STICKY NOTES (KATEX + COLOR/EDIT/DELETE + PERSISTENCE) */}
           {/* ================================================================= */}
           {activeSubTab === 'Sticky Notes' && activeMaterial && activeBundle && (
             <div className="space-y-6">
@@ -1169,15 +1328,36 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                   value={newStickyTitle}
                   onChange={(e) => setNewStickyTitle(e.target.value)}
                   placeholder="Sticky title..."
-                  className="px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC] text-xs font-medium flex-1 min-w-[200px]"
+                  className="px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC] text-xs font-medium flex-1 min-w-[180px]"
                 />
                 <input
                   type="text"
                   value={newStickyBody}
                   onChange={(e) => setNewStickyBody(e.target.value)}
                   placeholder="Sticky note with formula ($W = -nC_V\Delta T$)..."
-                  className="px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC] text-xs flex-2 min-w-[260px]"
+                  className="px-3.5 py-2 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] text-[#0F172A] dark:text-[#F8FAFC] text-xs flex-2 min-w-[220px]"
                 />
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'amber', cls: 'bg-amber-400' },
+                      { id: 'indigo', cls: 'bg-blue-500' },
+                      { id: 'emerald', cls: 'bg-emerald-500' },
+                    ] as const
+                  ).map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      aria-label={`Color ${c.id}`}
+                      onClick={() => setNewStickyColor(c.id)}
+                      className={`w-5 h-5 rounded-full ${c.cls} cursor-pointer transition-transform ${
+                        newStickyColor === c.id
+                          ? 'ring-2 ring-offset-2 ring-[#2563EB] dark:ring-offset-[#111827] scale-110'
+                          : 'opacity-70 hover:opacity-100'
+                      }`}
+                    />
+                  ))}
+                </div>
                 <button
                   type="submit"
                   className="px-4 py-2 rounded-lg btn-brand text-xs font-semibold transition-colors cursor-pointer"
@@ -1188,28 +1368,96 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
                 {[...customStickyNotes, ...activeBundle.stickyNotes].map((note, idx) => {
-                  const bgColors = [
-                    'bg-amber-50/95 border-amber-300/80 dark:bg-[#1E293B] dark:border-amber-500/30',
-                    'bg-[#F8FAFF] border-[#E2E8F0] dark:bg-[#1E293B] dark:border-white/[0.08]',
-                    'bg-emerald-50/80 border-emerald-200 dark:bg-[#1E293B] dark:border-[#00A86B]/30',
-                  ];
+                  const isCustomNote = customStickyNotes.some((c) => c.id === note.id);
+                  const isEditingThis = editingStickyId === note.id;
+                  const noteColorMap: Record<string, string> = {
+                    amber: 'bg-amber-50/95 border-amber-300/80 dark:bg-amber-950/35 dark:border-amber-500/35',
+                    indigo: 'bg-[#EFF6FF] border-[#BFDBFE] dark:bg-blue-950/35 dark:border-blue-500/35',
+                    emerald: 'bg-emerald-50/80 border-emerald-200 dark:bg-emerald-950/35 dark:border-[#00A86B]/35',
+                    rose: 'bg-rose-50/80 border-rose-200 dark:bg-rose-950/35 dark:border-rose-500/35',
+                  };
+                  const fallbackColors = [noteColorMap.amber, noteColorMap.indigo, noteColorMap.emerald];
+                  const cardColorCls =
+                    noteColorMap[note.color || ''] || fallbackColors[idx % fallbackColors.length];
                   return (
                     <div
                       key={note.id}
-                      className={`p-5 rounded-2xl border space-y-2.5 ${
-                        bgColors[idx % bgColors.length]
-                      } ${useHandFontOnCards ? HANDWRITING_FONT_MAP[handFont].cssClass : ''}`}
+                      className={`p-5 rounded-2xl border space-y-2.5 ${cardColorCls} ${
+                        useHandFontOnCards ? HANDWRITING_FONT_MAP[handFont].cssClass : ''
+                      }`}
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-sans font-semibold uppercase tracking-[0.06em] text-[#64748B] dark:text-[#94A3B8]">
-                          {note.subject}
+                          {note.subject} {isCustomNote ? '· Custom' : ''}
                         </span>
-                        <Bookmark className="w-4 h-4 text-[#64748B] dark:text-[#94A3B8]" />
+                        <div className="flex items-center gap-1.5 font-sans">
+                          {isCustomNote && !isEditingThis && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingStickyId(note.id);
+                                  setEditStickyTitle(note.title);
+                                  setEditStickyBody(note.body);
+                                }}
+                                className="px-2 py-0.5 rounded bg-white/80 dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.1] text-[10px] font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Delete sticky note ${note.title}`}
+                                onClick={() => handleDeleteCustomSticky(note.id)}
+                                className="px-2 py-0.5 rounded bg-rose-500/10 border border-rose-500/25 text-[10px] font-semibold text-rose-600 dark:text-rose-400 cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                            </>
+                          )}
+                          <Bookmark className="w-4 h-4 text-[#64748B] dark:text-[#94A3B8]" />
+                        </div>
                       </div>
-                      <h3 className="text-lg font-semibold text-[#0F172A] dark:text-[#F8FAFC]">{note.title}</h3>
-                      <div className="text-sm sm:text-base text-[#334155] dark:text-[#CBD5E1] leading-relaxed">
-                        <MathRichText content={note.body} />
-                      </div>
+                      {isEditingThis ? (
+                        <div className="space-y-2 font-sans text-xs">
+                          <input
+                            type="text"
+                            value={editStickyTitle}
+                            onChange={(e) => setEditStickyTitle(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#111827] text-[#0F172A] dark:text-[#F8FAFC]"
+                          />
+                          <textarea
+                            rows={2}
+                            value={editStickyBody}
+                            onChange={(e) => setEditStickyBody(e.target.value)}
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#111827] text-[#0F172A] dark:text-[#F8FAFC]"
+                          />
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleSaveEditedSticky(note.id)}
+                              className="px-3 py-1 rounded-md btn-brand font-semibold cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingStickyId(null)}
+                              className="px-3 py-1 rounded-md border border-[#E2E8F0] dark:border-white/[0.1] text-[#475569] dark:text-[#94A3B8] cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <h3 className="text-lg font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                            {note.title}
+                          </h3>
+                          <div className="text-sm sm:text-base text-[#334155] dark:text-[#CBD5E1] leading-relaxed">
+                            <MathRichText content={note.body} />
+                          </div>
+                        </>
+                      )}
                     </div>
                   );
                 })}
@@ -1231,16 +1479,50 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                     {activeMaterial.chapter} · {activeMaterial.subject}
                   </h2>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHandSourceType('summary_sheet');
-                    setActiveSubTab('Handwritten Notes');
-                  }}
-                  className="px-4 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-[#0F172A] dark:text-[#F8FAFC] text-xs font-medium transition-colors cursor-pointer"
-                >
-                  View Handwritten →
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const md = [
+                        `# ${activeMaterial.chapter} (${activeMaterial.subject})`,
+                        '',
+                        ...activeBundle.pages.map((pg) => {
+                          const bullets = pg.sections
+                            .flatMap((s) => s.bullets || [])
+                            .map((b) => `- ${b}`)
+                            .join('\n');
+                          return `## Section ${pg.pageNumber}: ${pg.heading}\n${pg.aiTutorSummary.english}\n${bullets}`;
+                        }),
+                      ].join('\n\n');
+                      void navigator.clipboard?.writeText(md);
+                      showToast('Copied Summary Sheet Markdown!');
+                    }}
+                    className="px-3.5 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-[#0F172A] dark:text-[#F8FAFC] text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    Copy Markdown
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      window.print();
+                      showToast('Opened Print / Save as PDF for Summary Sheet!');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-[#0F172A] dark:text-[#F8FAFC] text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5 text-[#64748B] dark:text-[#94A3B8]" />
+                    <span>Print / PDF</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHandSourceType('summary_sheet');
+                      setActiveSubTab('Handwritten Notes');
+                    }}
+                    className="px-4 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-[#0F172A] dark:text-[#F8FAFC] text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    View Handwritten →
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -1310,28 +1592,52 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                   </div>
                 </div>
 
-                {/* Chapter Filter Tabs */}
-                {availableFormulaChapters.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-3 border-t border-[#E2E8F0] dark:border-white/[0.08]">
+                {/* Subject & Chapter Filter Tabs */}
+                <div className="space-y-2.5 pt-3 border-t border-[#E2E8F0] dark:border-white/[0.08]">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#64748B] dark:text-[#94A3B8] mr-1">
-                      Chapter:
+                      Subject:
                     </span>
-                    {['All', ...availableFormulaChapters].map((ch) => (
+                    {(['All', 'Physics', 'Chemistry', 'Mathematics'] as const).map((subj) => (
                       <button
-                        key={ch}
+                        key={subj}
                         type="button"
-                        onClick={() => setFormulaChapterFilter(ch)}
+                        onClick={() => {
+                          setFormulaSubjectFilter(subj);
+                          setFormulaChapterFilter('All');
+                        }}
                         className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                          formulaChapterFilter === ch
-                            ? 'bg-[#2563EB] text-white font-semibold'
+                          formulaSubjectFilter === subj
+                            ? 'btn-brand font-semibold'
                             : 'bg-[#F8FAFF] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] text-[#475569] dark:text-[#CBD5E1]'
                         }`}
                       >
-                        {ch}
+                        {subj}
                       </button>
                     ))}
                   </div>
-                )}
+                  {availableFormulaChapters.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[#64748B] dark:text-[#94A3B8] mr-1">
+                        Chapter:
+                      </span>
+                      {['All', ...availableFormulaChapters].map((ch) => (
+                        <button
+                          key={ch}
+                          type="button"
+                          onClick={() => setFormulaChapterFilter(ch)}
+                          className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                            formulaChapterFilter === ch
+                              ? 'bg-[#2563EB] text-white font-semibold'
+                              : 'bg-[#F8FAFF] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] text-[#475569] dark:text-[#CBD5E1]'
+                          }`}
+                        >
+                          {ch}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
                 {/* Add Custom Formula Form */}
                 {showAddFormulaForm && (
@@ -1526,6 +1832,7 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
 // ============================================================================
 interface PracticeViewProps {
   onStartCBTMock: (examMode?: ExamTrack, options?: { resume?: boolean }) => void;
+  onLaunchPaperCBT?: (paperTitle: string, examMode: ExamTrack, questions: CBTQuestion[]) => void;
   onOpenInstantPractice: (paperTitle: string, customQuestions?: CBTQuestion[]) => void;
   onOpenCustomTestModal?: () => void;
   onOpenConvertOfflineModal?: () => void;
@@ -1538,6 +1845,7 @@ interface PracticeViewProps {
 
 export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
   onStartCBTMock,
+  onLaunchPaperCBT,
   onOpenInstantPractice,
   onOpenCustomTestModal,
   onOpenConvertOfflineModal,
@@ -1567,6 +1875,10 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
   const [packQuestions, setPackQuestions] = useState<
     Array<CBTQuestion & { paperId?: string; year?: number }>
   >([]);
+  const [mainBankQs, setMainBankQs] = useState<CBTQuestion[]>([]);
+  const [advBankQs, setAdvBankQs] = useState<CBTQuestion[]>([]);
+  const [neetBankQs, setNeetBankQs] = useState<CBTQuestion[]>([]);
+  const [bitsatBankQs, setBitsatBankQs] = useState<CBTQuestion[]>([]);
   const [savedDraft, setSavedDraft] = useState<CbtInProgressDraft | null>(() =>
     loadCbtInProgressDraft()
   );
@@ -1577,7 +1889,11 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
     Promise.allSettled([
       fetchLazyPyqPack('jee-main-shifts'),
       fetchLazyPyqPack('jee-advanced-papers'),
-    ]).then(([mainRes, advRes]) => {
+      fetchStrippedPyqPack('jee-main-mock-75'),
+      fetchStrippedPyqPack('jee-advanced-mock'),
+      fetchStrippedPyqPack('neet-ug-papers'),
+      fetchStrippedPyqPack('bitsat-papers'),
+    ]).then(([mainShiftRes, advShiftRes, main75Res, advMockRes, neetRes, bitsatRes]) => {
       if (!active) return;
       const normalizePack = (packData: any, examType: ExamTrack) => {
         const list = Array.isArray(packData?.questions) ? packData.questions : [];
@@ -1585,6 +1901,7 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
           id: String(q.id),
           number: Number(q.questionNumber || idx + 1),
           subject: q.subject || 'Physics',
+          subTrackLabel: q.subTrackLabel,
           section: q.section || 'Section A',
           chapter: q.chapter || 'General',
           stem: q.stem || '',
@@ -1602,10 +1919,10 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
               ? 'paragraph'
               : q.questionType === 'NUMERICAL'
               ? 'numerical'
-              : undefined,
-          matrixListI: q.matrixRows,
-          matrixListII: q.matrixCols,
-          paragraphContext: q.paragraphPassage,
+              : q.advancedFormat,
+          matrixListI: q.matrixRows || q.matrixListI,
+          matrixListII: q.matrixCols || q.matrixListII,
+          paragraphContext: q.paragraphPassage || q.paragraphContext,
           difficultyBucket:
             q.difficulty === 'Easy'
               ? 'Beginner'
@@ -1621,20 +1938,25 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
       };
 
       const mainQs =
-        mainRes.status === 'fulfilled' ? normalizePack(mainRes.value, 'JEE Main') : [];
+        mainShiftRes.status === 'fulfilled' ? normalizePack(mainShiftRes.value, 'JEE Main') : [];
       const advQs =
-        advRes.status === 'fulfilled' ? normalizePack(advRes.value, 'JEE Advanced') : [];
+        advShiftRes.status === 'fulfilled' ? normalizePack(advShiftRes.value, 'JEE Advanced') : [];
       setPackQuestions([...mainQs, ...advQs]);
+      if (main75Res.status === 'fulfilled') setMainBankQs(main75Res.value);
+      if (advMockRes.status === 'fulfilled') setAdvBankQs(advMockRes.value);
+      if (neetRes.status === 'fulfilled') setNeetBankQs(neetRes.value);
+      if (bitsatRes.status === 'fulfilled') setBitsatBankQs(bitsatRes.value);
     });
     return () => {
       active = false;
     };
   }, []);
 
-  // PYQ Bank Filters (Including MathonGo Marks-style Buckets)
+  // PYQ Bank Filters (Including MathonGo Marks-style Buckets & Chapter Filter)
   const [pyqSubjectFilter, setPyqSubjectFilter] = useState<
     'All' | 'Physics' | 'Chemistry' | 'Mathematics'
   >('All');
+  const [pyqChapterFilter, setPyqChapterFilter] = useState<string>('All');
   const [pyqBucketFilter, setPyqBucketFilter] = useState<
     'All' | 'Beginner' | 'Must-Do' | 'Advanced Climb'
   >('All');
@@ -1679,22 +2001,38 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
     return String(p.year) === paperFilter;
   });
 
-  const combinedPyqPool = useMemo(
-    () => [
+  const combinedPyqPool = useMemo(() => {
+    const map = new Map<string, CBTQuestion & { paperId?: string; year?: number }>();
+    for (const q of [
       ...packQuestions,
-      ...CBT_MOCK_QUESTIONS.slice(0, 30),
-      ...JEE_ADVANCED_PAPER_QUESTIONS,
-      ...NEET_UG_PAPER_QUESTIONS,
-      ...BITSAT_PAPER_QUESTIONS,
-    ],
-    [packQuestions]
-  );
+      ...mainBankQs.slice(0, 30),
+      ...advBankQs,
+      ...neetBankQs,
+      ...bitsatBankQs,
+    ]) {
+      if (!map.has(q.id)) map.set(q.id, q);
+    }
+    return Array.from(map.values());
+  }, [packQuestions, mainBankQs, advBankQs, neetBankQs, bitsatBankQs]);
+
+  const availablePyqChapters = useMemo(() => {
+    const set = new Set<string>();
+    combinedPyqPool.forEach((q) => {
+      if (pyqSubjectFilter === 'All' || q.subject === pyqSubjectFilter) {
+        if (q.chapter) set.add(q.chapter);
+      }
+    });
+    return ['All', ...Array.from(set).sort()];
+  }, [combinedPyqPool, pyqSubjectFilter]);
 
   const filteredPyqs = combinedPyqPool.filter((q) => {
     const subjMatch = pyqSubjectFilter === 'All' || q.subject === pyqSubjectFilter;
+    const chapMatch =
+      pyqChapterFilter === 'All' ||
+      canonicalizeNtaChapter(q.chapter) === canonicalizeNtaChapter(pyqChapterFilter);
     const bucketMatch =
       pyqBucketFilter === 'All' || (q.difficultyBucket || 'Must-Do') === pyqBucketFilter;
-    return subjMatch && bucketMatch;
+    return subjMatch && chapMatch && bucketMatch;
   });
 
   const matchedCustomQuestions = useMemo(
@@ -1708,8 +2046,8 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
   );
 
   const getQuestionsForOfficialPaper = (paperItem: (typeof OFFICIAL_PAPERS_LIST)[number]): CBTQuestion[] => {
-    if (paperItem.paper.includes('NEET UG')) return NEET_UG_PAPER_QUESTIONS;
-    if (paperItem.paper.includes('BITSAT')) return BITSAT_PAPER_QUESTIONS;
+    if (paperItem.paper.includes('NEET UG')) return neetBankQs;
+    if (paperItem.paper.includes('BITSAT')) return bitsatBankQs;
     const isAdv = paperItem.paper.includes('Advanced');
     const exactShift = packQuestions.filter((q) => q.paperId === paperItem.id);
     const sameYear = packQuestions.filter(
@@ -1718,7 +2056,7 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
         String(q.year || '') === String(paperItem.year) &&
         (isAdv ? q.examType === 'JEE Advanced' : q.examType === 'JEE Main')
     );
-    const fallbackPool = isAdv ? JEE_ADVANCED_PAPER_QUESTIONS : CBT_MOCK_QUESTIONS.slice(0, 12);
+    const fallbackPool = isAdv ? advBankQs : mainBankQs.slice(0, 12);
     const seen = new Set<string>();
     const combined: CBTQuestion[] = [];
     for (const q of [...exactShift, ...sameYear, ...fallbackPool]) {
@@ -2017,7 +2355,17 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onStartCBTMock(paperTrack)}
+                      onClick={() => {
+                        const paperQs = getQuestionsForOfficialPaper(paperItem).map((q, idx) => ({
+                          ...q,
+                          number: idx + 1,
+                        }));
+                        if (onLaunchPaperCBT && paperQs.length > 0) {
+                          onLaunchPaperCBT(paperItem.paper, paperTrack, paperQs);
+                        } else {
+                          onStartCBTMock(paperTrack);
+                        }
+                      }}
                       className="px-3.5 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer transition-colors"
                     >
                       CBT Mode →
@@ -2042,7 +2390,10 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
                 <button
                   key={subj}
                   type="button"
-                  onClick={() => setPyqSubjectFilter(subj)}
+                  onClick={() => {
+                    setPyqSubjectFilter(subj);
+                    setPyqChapterFilter('All');
+                  }}
                   className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
                     pyqSubjectFilter === subj
                       ? 'bg-[#2563EB] text-white'
@@ -2052,6 +2403,24 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
                   {subj}
                 </button>
               ))}
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-semibold text-[#64748B] dark:text-[#94A3B8]">
+                Chapter:
+              </span>
+              <select
+                value={pyqChapterFilter}
+                onChange={(e) => setPyqChapterFilter(e.target.value)}
+                aria-label="Filter PYQs by Chapter"
+                className="px-3 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] max-w-[230px]"
+              >
+                {availablePyqChapters.map((ch) => (
+                  <option key={ch} value={ch}>
+                    {ch === 'All' ? 'All Chapters' : ch}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -2827,6 +3196,8 @@ interface CBTMockExamProps {
   customQuestions?: CBTQuestion[];
   customDurationMinutes?: number;
   customPaperTitle?: string;
+  convertedTestId?: string;
+  gradingToken?: string;
   sessionId?: string;
   resumeFromDraft?: boolean;
   onSubmitMock: (
@@ -2845,6 +3216,8 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
   customQuestions,
   customDurationMinutes,
   customPaperTitle,
+  convertedTestId,
+  gradingToken,
   sessionId: _sessionId,
   resumeFromDraft = false,
   onSubmitMock,
@@ -2863,21 +3236,57 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
   const existingDraft = sessionInit.shouldResumeDraft ? rawExistingDraft : null;
 
   const [examMode, setExamMode] = useState<ExamTrack>(sessionInit.examMode);
+  const [loadedModeQuestions, setLoadedModeQuestions] = useState<CBTQuestion[]>([]);
+  const [loadingModeQuestions, setLoadingModeQuestions] = useState<boolean>(!isCustomTest);
+  const [modeLoadError, setModeLoadError] = useState<string | null>(null);
 
-  const getQuestionsForMode = (mode: ExamTrack): CBTQuestion[] => {
-    if (customQuestions && customQuestions.length > 0) return customQuestions;
-    if (mode === 'JEE Advanced') return JEE_ADVANCED_PAPER_QUESTIONS;
-    if (mode === 'NEET UG') return NEET_UG_PAPER_QUESTIONS;
-    if (mode === 'BITSAT') return BITSAT_PAPER_QUESTIONS;
-    return CBT_MOCK_QUESTIONS;
+  const packIdForMode = (
+    mode: ExamTrack
+  ): 'jee-main-mock-75' | 'jee-advanced-mock' | 'neet-ug-papers' | 'bitsat-papers' => {
+    if (mode === 'JEE Advanced') return 'jee-advanced-mock';
+    if (mode === 'NEET UG') return 'neet-ug-papers';
+    if (mode === 'BITSAT') return 'bitsat-papers';
+    return 'jee-main-mock-75';
   };
 
-  const questionsList = getQuestionsForMode(examMode);
+  useEffect(() => {
+    if (isCustomTest) {
+      setLoadingModeQuestions(false);
+      return;
+    }
+    let active = true;
+    setLoadingModeQuestions(true);
+    setModeLoadError(null);
+    void fetchStrippedPyqPack(packIdForMode(examMode))
+      .then((qs) => {
+        if (!active) return;
+        if (qs.length === 0) {
+          setModeLoadError('Unable to load server exam pack. Please check connection and retry.');
+          return;
+        }
+        setLoadedModeQuestions(qs);
+        setResponses((prev) => {
+          const hasAnyPrev = qs.some((q) => Boolean(prev[q.id]));
+          return hasAnyPrev ? prev : buildInitialResponses(qs);
+        });
+      })
+      .catch(() => {
+        if (active) setModeLoadError('Unable to load server exam pack.');
+      })
+      .finally(() => {
+        if (active) setLoadingModeQuestions(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [examMode, isCustomTest]);
+
+  const questionsList = isCustomTest && customQuestions ? customQuestions : loadedModeQuestions;
   const initialQuestion =
     questionsList.find((q) => q.number === sessionInit.initialQNumber) || questionsList[0];
 
-  const [activeSubject, setActiveSubject] = useState<'Physics' | 'Chemistry' | 'Mathematics'>(
-    initialQuestion?.subject || questionsList[0]?.subject || 'Physics'
+  const [activeSubjectTab, setActiveSubjectTab] = useState<string>(
+    initialQuestion?.subTrackLabel || initialQuestion?.subject || 'Physics'
   );
   const [activeSection, setActiveSection] = useState<'Section A' | 'Section B'>(
     initialQuestion?.section || 'Section A'
@@ -2914,9 +3323,19 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
         correctIndices?: number[];
         numericalAnswer?: number;
         explanation: string;
+        userAnswerLabel?: string;
+        correctAnswerLabel?: string;
       }
     >
   >({});
+  const [serverGradeMeta, setServerGradeMeta] = useState<{
+    estimatedPercentile?: number;
+    estimatedRankBand?: string;
+    subjectBreakdown?: Record<
+      string,
+      { score: number; maxMarks: number; correct: number; incorrect: number; skipped: number }
+    >;
+  }>({});
 
   const buildInitialResponses = (list: CBTQuestion[]) => {
     const init: Record<string, CBTQuestionResponse> = {};
@@ -2944,54 +3363,89 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
     return buildInitialResponses(questionsList);
   });
 
+  const latestDraftSnapshotRef = useRef({
+    examMode,
+    secondsRemaining,
+    currentQNumber,
+    responses,
+    focusEvents,
+    proctorWarningLog,
+  });
+  latestDraftSnapshotRef.current = {
+    examMode,
+    secondsRemaining,
+    currentQNumber,
+    responses,
+    focusEvents,
+    proctorWarningLog,
+  };
+  const autoSubmittedOnExpiryRef = useRef(false);
+
   // Reset responses when switching exam mode
   const handleSwitchExamMode = (mode: ExamTrack) => {
-    const nextList = getQuestionsForMode(mode);
+    if (isCustomTest) return;
     setExamMode(mode);
-    setActiveSubject(nextList[0]?.subject || 'Physics');
+    setActiveSubjectTab('Physics');
     setActiveSection('Section A');
     setCurrentQNumber(1);
     setSecondsRemaining(180 * 60);
-    setResponses(buildInitialResponses(nextList));
+    setSubmittedSummary(null);
+    setServerSolutions({});
+    setServerGradeMeta({});
+    autoSubmittedOnExpiryRef.current = false;
   };
 
-  const currentQuestion =
+  const currentQuestion: CBTQuestion | undefined =
     questionsList.find((q) => q.number === currentQNumber) || questionsList[0];
 
   // 1-second exam timer + per-question time-spent tracker
   useEffect(() => {
-    if (submittedSummary) return;
+    if (submittedSummary || loadingModeQuestions || !currentQuestion) return;
     const timer = setInterval(() => {
       setSecondsRemaining((prev) => (prev > 0 ? prev - 1 : 0));
-      if (currentQuestion) {
-        setResponses((prev) => {
-          const cur = prev[currentQuestion.id];
-          if (!cur) return prev;
-          return {
-            ...prev,
-            [currentQuestion.id]: {
-              ...cur,
-              timeSpentSec: (cur.timeSpentSec || 0) + 1,
-            },
-          };
-        });
-      }
+      setResponses((prev) => {
+        const cur = prev[currentQuestion.id];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [currentQuestion.id]: {
+            ...cur,
+            timeSpentSec: (cur.timeSpentSec || 0) + 1,
+          },
+        };
+      });
     }, 1000);
     return () => clearInterval(timer);
-  }, [currentQuestion?.id, submittedSummary]);
+  }, [currentQuestion?.id, submittedSummary, loadingModeQuestions]);
 
-  // 15-Second Crash-Recovery Auto-Save Loop for official mocks (isolated away from Custom Tests)
+  // Auto-submit when countdown hits zero
+  useEffect(() => {
+    if (
+      secondsRemaining === 0 &&
+      !submittedSummary &&
+      !submittingCbt &&
+      !loadingModeQuestions &&
+      questionsList.length > 0 &&
+      !autoSubmittedOnExpiryRef.current
+    ) {
+      autoSubmittedOnExpiryRef.current = true;
+      void handleTriggerSubmit();
+    }
+  }, [secondsRemaining, submittedSummary, submittingCbt, loadingModeQuestions, questionsList.length]);
+
+  // 15-Second Crash-Recovery Auto-Save Loop using ref (never resets every second)
   useEffect(() => {
     if (submittedSummary || isCustomTest) return;
     const performAutoSave = () => {
+      const snap = latestDraftSnapshotRef.current;
       const nowIso = new Date().toISOString();
       void saveCbtInProgressDraft({
-        examMode,
-        secondsRemaining,
-        currentQNumber,
-        responses,
-        focusSwitchCount: focusEvents,
-        focusEvents: proctorWarningLog,
+        examMode: snap.examMode,
+        secondsRemaining: snap.secondsRemaining,
+        currentQNumber: snap.currentQNumber,
+        responses: snap.responses,
+        focusSwitchCount: snap.focusEvents,
+        focusEvents: snap.proctorWarningLog,
         savedAt: nowIso,
       });
       setLastAutoSavedTime(
@@ -3005,16 +3459,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
 
     const interval = setInterval(performAutoSave, 15000);
     return () => clearInterval(interval);
-  }, [
-    isCustomTest,
-    examMode,
-    secondsRemaining,
-    currentQNumber,
-    responses,
-    focusEvents,
-    proctorWarningLog,
-    submittedSummary,
-  ]);
+  }, [isCustomTest, submittedSummary]);
 
   // Fullscreen lock & Tab-Switch / Blur 3-Strike Proctoring Detector
   useEffect(() => {
@@ -3067,16 +3512,36 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
     }
   };
 
-  const currentResponse: CBTQuestionResponse = responses[currentQuestion.id] || {
-    status: 'not_answered',
-    selectedOption: null,
-    selectedOptions: [],
-    numericalValue: '',
-    timeSpentSec: 0,
-  };
+  const subjectTabs = useMemo(() => {
+    if (examMode === 'NEET UG') {
+      return ['Physics', 'Chemistry', 'Biology (Botany & Zoology)'];
+    }
+    if (examMode === 'BITSAT') {
+      return ['Physics', 'Chemistry', 'Mathematics', 'English & Logical Reasoning'];
+    }
+    return ['Physics', 'Chemistry', 'Mathematics'];
+  }, [examMode]);
+
+  const currentResponse: CBTQuestionResponse = currentQuestion
+    ? responses[currentQuestion.id] || {
+        status: 'not_answered',
+        selectedOption: null,
+        selectedOptions: [],
+        numericalValue: '',
+        timeSpentSec: 0,
+      }
+    : {
+        status: 'not_answered',
+        selectedOption: null,
+        selectedOptions: [],
+        numericalValue: '',
+        timeSpentSec: 0,
+      };
+
+  const getQuestionTab = (q: CBTQuestion) => q.subTrackLabel || q.subject;
 
   const subjectQuestions = questionsList.filter((q) => {
-    if (q.subject !== activeSubject) return false;
+    if (getQuestionTab(q) !== activeSubjectTab) return false;
     if (examMode === 'JEE Main') {
       return (q.section || 'Section A') === activeSection;
     }
@@ -3086,7 +3551,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
   const handleJumpToQuestion = (qNum: number) => {
     const targetQ = questionsList.find((q) => q.number === qNum);
     if (!targetQ) return;
-    setActiveSubject(targetQ.subject);
+    setActiveSubjectTab(getQuestionTab(targetQ));
     if (examMode === 'JEE Main' && targetQ.section) {
       setActiveSection(targetQ.section);
     }
@@ -3112,6 +3577,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
   };
 
   const handleSelectSingleOption = (optIdx: number) => {
+    if (!currentQuestion) return;
     setResponses((prev) => ({
       ...prev,
       [currentQuestion.id]: {
@@ -3122,6 +3588,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
   };
 
   const handleToggleMultipleOption = (optIdx: number) => {
+    if (!currentQuestion) return;
     const currentMulti = currentResponse.selectedOptions || [];
     const nextMulti = currentMulti.includes(optIdx)
       ? currentMulti.filter((i: number) => i !== optIdx)
@@ -3136,6 +3603,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
   };
 
   const handleNumericalDirectChange = (rawValue: string) => {
+    if (!currentQuestion) return;
     const sanitized = sanitizeNumericalInputValue(rawValue);
     setResponses((prev) => ({
       ...prev,
@@ -3147,6 +3615,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
   };
 
   const handleNumericalKeyPress = (key: string) => {
+    if (!currentQuestion) return;
     const curVal = currentResponse.numericalValue || '';
     let nextVal = curVal;
     if (key === 'CLEAR') nextVal = '';
@@ -3162,9 +3631,11 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
     }));
   };
 
-  const isNumericalQ =
-    currentQuestion.section === 'Section B' || currentQuestion.advancedFormat === 'numerical';
-  const isMultipleQ = currentQuestion.advancedFormat === 'multiple';
+  const isNumericalQ = Boolean(
+    currentQuestion &&
+      (currentQuestion.section === 'Section B' || currentQuestion.advancedFormat === 'numerical')
+  );
+  const isMultipleQ = Boolean(currentQuestion && currentQuestion.advancedFormat === 'multiple');
 
   const hasAnswerValue = () => {
     if (isNumericalQ) {
@@ -3176,12 +3647,18 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
     return currentResponse.selectedOption !== null;
   };
 
+  const hasUnsavedSelection =
+    hasAnswerValue() &&
+    currentResponse.status !== 'answered' &&
+    currentResponse.status !== 'answered_marked';
+
   const advanceToNextQuestion = () => {
     const nextNum = currentQNumber < questionsList.length ? currentQNumber + 1 : 1;
     handleJumpToQuestion(nextNum);
   };
 
   const handleSaveAndNext = () => {
+    if (!currentQuestion) return;
     const answered = hasAnswerValue();
     const nextResponses: Record<string, CBTQuestionResponse> = {
       ...responses,
@@ -3214,6 +3691,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
   };
 
   const handleMarkForReviewAndNext = () => {
+    if (!currentQuestion) return;
     const answered = hasAnswerValue();
     setResponses((prev) => ({
       ...prev,
@@ -3226,6 +3704,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
   };
 
   const handleClearResponse = () => {
+    if (!currentQuestion) return;
     setResponses((prev) => ({
       ...prev,
       [currentQuestion.id]: {
@@ -3238,7 +3717,24 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
     }));
   };
 
+  const handleSaveAndExit = () => {
+    if (!isCustomTest) {
+      const snap = latestDraftSnapshotRef.current;
+      void saveCbtInProgressDraft({
+        examMode: snap.examMode,
+        secondsRemaining: snap.secondsRemaining,
+        currentQNumber: snap.currentQNumber,
+        responses: snap.responses,
+        focusSwitchCount: snap.focusEvents,
+        focusEvents: snap.proctorWarningLog,
+        savedAt: new Date().toISOString(),
+      });
+    }
+    onExitMock();
+  };
+
   const handleTriggerSubmit = async () => {
+    if (questionsList.length === 0) return;
     setSubmittingCbt(true);
     setSubmitCbtError(null);
     try {
@@ -3254,6 +3750,8 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
             : undefined,
         responses,
         examMode,
+        convertedTestId,
+        gradingToken,
       });
 
       if (!graded.ok) {
@@ -3268,6 +3766,11 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
       }
       const summary = graded.data.summary as CBTMockSummary;
       setServerSolutions(graded.data.questionSolutions || {});
+      setServerGradeMeta({
+        estimatedPercentile: graded.data.estimatedPercentile,
+        estimatedRankBand: graded.data.estimatedRankBand,
+        subjectBreakdown: graded.data.subjectBreakdown,
+      });
       setSubmittedSummary(summary);
       if (onRecordMistake && summary.questionDetails) {
         summary.questionDetails.forEach((detail: QuestionAttemptDetail) => {
@@ -3295,6 +3798,56 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
       setSubmittingCbt(false);
     }
   };
+
+  if (loadingModeQuestions && questionsList.length === 0) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFF] dark:bg-[#070B14] flex flex-col items-center justify-center p-6 gap-4 text-center">
+        <Loader2 className="w-8 h-8 animate-spin text-[#2563EB]" />
+        <div className="space-y-1">
+          <h2 className="text-base font-bold text-[#0F172A] dark:text-[#F8FAFC]">
+            Loading {examMode} Proctored CBT Console...
+          </h2>
+          <p className="text-xs text-[#475569] dark:text-[#94A3B8]">
+            Fetching key-stripped server exam pack and timer configuration.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onExitMock}
+          className="px-4 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] text-xs font-semibold text-[#475569] dark:text-[#94A3B8] cursor-pointer"
+        >
+          Cancel
+        </button>
+      </div>
+    );
+  }
+
+  if (modeLoadError || !currentQuestion) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFF] dark:bg-[#070B14] flex flex-col items-center justify-center p-6 gap-4 text-center">
+        <AlertTriangle className="w-8 h-8 text-amber-500" />
+        <p className="text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+          {modeLoadError || 'No exam questions available.'}
+        </p>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => handleSwitchExamMode(examMode)}
+            className="px-4 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer"
+          >
+            Retry
+          </button>
+          <button
+            type="button"
+            onClick={onExitMock}
+            className="px-4 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer"
+          >
+            Exit CBT
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   const livePaletteCounts = questionsList.reduce(
     (acc, q) => {
@@ -3411,7 +3964,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
 
           <button
             type="button"
-            onClick={onExitMock}
+            onClick={handleSaveAndExit}
             className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer transition-colors"
           >
             Save &amp; Exit
@@ -3455,17 +4008,17 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
           {/* Subject & Section Bar */}
           <div className="bg-white dark:bg-[#111827] rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] p-3 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
-              {(['Physics', 'Chemistry', 'Mathematics'] as const).map((subj) => {
-                const active = activeSubject === subj;
-                const subjCount = questionsList.filter((q) => q.subject === subj).length;
+              {subjectTabs.map((subj) => {
+                const active = activeSubjectTab === subj;
+                const subjCount = questionsList.filter((q) => getQuestionTab(q) === subj).length;
                 if (isCustomTest && subjCount === 0) return null;
-                const firstQ = questionsList.find((q) => q.subject === subj);
+                const firstQ = questionsList.find((q) => getQuestionTab(q) === subj);
                 return (
                   <button
                     key={subj}
                     type="button"
                     onClick={() => {
-                      setActiveSubject(subj);
+                      setActiveSubjectTab(subj);
                       setActiveSection(firstQ?.section || 'Section A');
                       if (firstQ) handleJumpToQuestion(firstQ.number);
                     }}
@@ -3485,7 +4038,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
               <div className="flex flex-wrap items-center gap-2">
                 {(['Section A', 'Section B'] as const).map((sec) => {
                   const secQs = questionsList.filter(
-                    (q) => q.subject === activeSubject && (q.section || 'Section A') === sec
+                    (q) => getQuestionTab(q) === activeSubjectTab && (q.section || 'Section A') === sec
                   );
                   if (isCustomTest && secQs.length === 0) return null;
                   const active = activeSection === sec;
@@ -3548,10 +4101,11 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
                 <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums font-semibold">
                   <span className="text-[#00A86B] bg-[#00A86B]/10 border border-[#00A86B]/25 px-2.5 py-1 rounded-md">
                     +
-                    {examMode === 'JEE Advanced' &&
-                    (currentQuestion.advancedFormat === 'single' ||
-                      currentQuestion.advancedFormat === 'matrix' ||
-                      currentQuestion.advancedFormat === 'paragraph')
+                    {examMode === 'BITSAT' ||
+                    (examMode === 'JEE Advanced' &&
+                      (currentQuestion.advancedFormat === 'single' ||
+                        currentQuestion.advancedFormat === 'matrix' ||
+                        currentQuestion.advancedFormat === 'paragraph'))
                       ? 3
                       : 4}{' '}
                     Correct
@@ -3827,7 +4381,7 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
           {/* Question Palette Grid */}
           <div className="flex-1 bg-white dark:bg-[#111827] rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] p-4 max-h-[380px] overflow-y-auto">
             <h3 className="text-xs font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#94A3B8] mb-3">
-              {activeSubject} • {examMode === 'JEE Main' ? activeSection : 'Paper 1'} Palette
+              {activeSubjectTab} • {examMode === 'JEE Main' ? activeSection : examMode} Palette
             </h3>
             <div className="grid grid-cols-5 gap-2">
               {subjectQuestions.map((q) => {
@@ -3889,7 +4443,12 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
           </button>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {hasUnsavedSelection && (
+            <span className="px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-800 dark:text-amber-300 text-[11px] font-semibold">
+              Unsaved selection — click Save &amp; Next
+            </span>
+          )}
           {submitCbtError && (
             <span className="text-xs font-medium text-rose-600 dark:text-rose-400">
               {submitCbtError}
@@ -3931,6 +4490,9 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
                 <strong className="text-[#0F172A] dark:text-[#F8FAFC]">JEE Advanced Multiple-Choice:</strong> +4 if all correct options chosen, +1 partial mark per correct option if no wrong option is chosen, -2 if any wrong option is chosen.
               </li>
               <li>
+                <strong className="text-[#0F172A] dark:text-[#F8FAFC]">BITSAT Speed CBT:</strong> +3 for correct answer, -1 negative marking across Physics, Chemistry, Mathematics, English &amp; LR.
+              </li>
+              <li>
                 Questions Marked for Review WITH a saved answer are evaluated for marks per NTA rules.
               </li>
             </ul>
@@ -3959,6 +4521,12 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
                 <h3 className="text-2xl font-bold tabular-nums text-white mt-0.5">
                   Score: {submittedSummary.totalScore} / {submittedSummary.maxScore}
                 </h3>
+                {typeof serverGradeMeta.estimatedPercentile === 'number' && (
+                  <p className="text-xs text-blue-200 tabular-nums mt-1">
+                    Estimated Percentile: <strong>{serverGradeMeta.estimatedPercentile}%ile</strong>
+                    {serverGradeMeta.estimatedRankBand ? ` · Est. Rank Band: ${serverGradeMeta.estimatedRankBand}` : ''}
+                  </p>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums font-semibold">
                 <span className="px-3 py-1.5 rounded-lg bg-[#00A86B]/15 border border-[#00A86B]/30 text-emerald-300">
@@ -3968,26 +4536,51 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
                   Incorrect: {submittedSummary.incorrectCount}
                 </span>
                 <span className="px-3 py-1.5 rounded-lg bg-white/[0.08] border border-white/[0.12] text-slate-200">
+                  Skipped: {submittedSummary.unansweredCount}
+                </span>
+                <span className="px-3 py-1.5 rounded-lg bg-white/[0.08] border border-white/[0.12] text-slate-200">
                   Accuracy: {submittedSummary.accuracyPct}%
                 </span>
               </div>
             </div>
 
             <div className="flex-1 overflow-y-auto p-6 space-y-4">
+              {serverGradeMeta.subjectBreakdown && Object.keys(serverGradeMeta.subjectBreakdown).length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {Object.entries(serverGradeMeta.subjectBreakdown).map(([subjName, sb]) => (
+                    <div
+                      key={subjName}
+                      className="p-3.5 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] space-y-1 text-xs"
+                    >
+                      <div className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">{subjName}</div>
+                      <div className="text-base font-bold tabular-nums text-[#2563EB] dark:text-[#60A5FA]">
+                        {sb.score} / {sb.maxMarks}
+                      </div>
+                      <div className="text-[11px] text-[#475569] dark:text-[#94A3B8] tabular-nums">
+                        +{sb.correct} Correct · {sb.incorrect} Wrong · {sb.skipped} Skipped
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {questionsList.map((q) => {
                 const detail = submittedSummary.questionDetails?.find(
                   (d) => d.questionId === q.id
                 );
+                const sol = serverSolutions[q.id];
+                const userAnsLabel = sol?.userAnswerLabel || detail?.userAnswerLabel || 'Unattempted';
+                const correctAnsLabel = sol?.correctAnswerLabel || detail?.correctAnswerLabel || 'N/A';
                 const isPartial =
                   detail && detail.isAttempted && !detail.isCorrect && detail.marksAwarded > 0;
                 return (
                   <div
                     key={q.id}
-                    className="p-4 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B]/70 space-y-2"
+                    className="p-4 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B]/70 space-y-2.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-xs tabular-nums font-semibold text-[#2563EB] dark:text-[#60A5FA]">
-                        Q{q.number} • {q.subject} ({q.chapter}) • {detail?.timeSpentSec || 0}s
+                        Q{q.number} • {q.subTrackLabel || q.subject} ({q.chapter}) • {detail?.timeSpentSec || 0}s
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded-md text-[11px] tabular-nums font-semibold border ${
@@ -4012,12 +4605,27 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
                       <MathRichText content={q.stem} />
                     </div>
 
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                      <div className="p-2.5 rounded-lg bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08]">
+                        <span className="text-[10px] font-semibold uppercase text-[#64748B] dark:text-[#94A3B8] block">
+                          Your Answer
+                        </span>
+                        <MathRichText content={userAnsLabel} inline className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]" />
+                      </div>
+                      <div className="p-2.5 rounded-lg bg-emerald-500/5 border border-emerald-500/20">
+                        <span className="text-[10px] font-semibold uppercase text-[#00A86B] dark:text-emerald-400 block">
+                          Correct Answer
+                        </span>
+                        <MathRichText content={correctAnsLabel} inline className="font-semibold text-[#00A86B] dark:text-emerald-300" />
+                      </div>
+                    </div>
+
                     <div className="text-xs text-[#334155] dark:text-[#CBD5E1] bg-white dark:bg-[#111827] p-3 rounded-xl border border-[#E2E8F0] dark:border-white/[0.08]">
                       <strong className="text-[#0F172A] dark:text-[#F8FAFC] block mb-1">
                         Server-Verified Step-by-Step Solution:
                       </strong>
                       <MathRichText
-                        content={serverSolutions[q.id]?.explanation || q.explanation}
+                        content={sol?.explanation || q.explanation || 'Step-by-step explanation unavailable for this item.'}
                       />
                     </div>
                   </div>
@@ -4031,7 +4639,21 @@ export const CBTMockExamView: React.FC<CBTMockExamProps> = ({
               </span>
               <button
                 type="button"
-                onClick={() => onSubmitMock(submittedSummary, focusEvents, questionsList, responses)}
+                onClick={() => {
+                  const hydratedQuestions = questionsList.map((q) => {
+                    const sol = serverSolutions[q.id];
+                    return sol
+                      ? {
+                          ...q,
+                          correctIndex: sol.correctIndex,
+                          correctIndices: sol.correctIndices,
+                          numericalAnswer: sol.numericalAnswer,
+                          explanation: sol.explanation,
+                        }
+                      : q;
+                  });
+                  onSubmitMock(submittedSummary, focusEvents, hydratedQuestions, responses);
+                }}
                 className="px-5 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer transition-colors"
               >
                 Finish &amp; Go to Progress Dashboard →

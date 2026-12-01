@@ -7,12 +7,13 @@ import {
   JEE_ADVANCED_PAPER_QUESTIONS,
   NEET_UG_PAPER_QUESTIONS,
   BITSAT_PAPER_QUESTIONS,
-} from '../../data/jeeInitialContent';
+} from '../data/examQuestionBanks';
 import { EXPANDED_NTA_58_CHAPTERS } from '../../data/expandedNta58Chapters';
 import { Type } from '@google/genai';
 import {
-  buildThinkingFallbackChain,
+  ALLOWED_GEMINI_MODELS,
   generateWithModelFallback,
+  getModelRoutingConfig,
   getValidatedGenAIClient,
   gradeCbtAttemptOnServer,
   sendStructuredUpstreamError,
@@ -25,15 +26,18 @@ import {
 import { OFFICIAL_EXAM_SPECS } from '../../config/examSpecs';
 import {
   AUTHORITATIVE_KEY_VERSION,
+  AuthoritativeKeyEntry,
   resolveServerAnswerKey,
+  signConvertedPaperKeys,
   stripQuestionAnswerKeys,
 } from '../data/authoritativeAnswerKeys';
-import { adminListCollection, adminSetDoc } from '../persistence/firestoreAdminStore';
+import { adminGetDoc, adminListCollection, adminSetDoc } from '../persistence/firestoreAdminStore';
 import {
   normalizeConvertedCbtPaper,
   parseModelJsonPayload,
 } from '../convertedPaperNormalizer';
 import { ConvertedPaperPattern } from '../../utils/jeeEngine';
+import { normalizeRasterImageMime } from '../../utils/rasterUploadGuard';
 
 export const pyqAndCbtRouter = Router();
 
@@ -56,6 +60,18 @@ const reportRateLimit = createRouteRateLimiter({
   maxPerMinute: 10,
   keyPrefix: 'pyq_report',
   errorCode: 'ISSUE_REPORT_RATE_LIMIT',
+});
+
+const verifyAnswerRateLimit = createRouteRateLimiter({
+  maxPerMinute: 45,
+  keyPrefix: 'pyq_verify_answer',
+  errorCode: 'VERIFY_ANSWER_RATE_LIMIT',
+});
+
+const cbtGradeRateLimit = createRouteRateLimiter({
+  maxPerMinute: 12,
+  keyPrefix: 'cbt_grade',
+  errorCode: 'CBT_GRADE_RATE_LIMIT',
 });
 
 const ALL_SERVER_PYQS = [
@@ -130,124 +146,242 @@ pyqAndCbtRouter.get('/pyq/packs/:packId', (req: Request, res: Response) => {
     }
   }
 
-  if (rawPackId === 'jee-advanced-papers') {
+  if (rawPackId === 'jee-advanced-papers' || rawPackId === 'jee-advanced-mock') {
     res.json({
-      packId: 'jee-advanced-papers',
-      title: 'JEE Advanced Multi-Format Sample Pack (Curated Sample)',
+      packId: rawPackId,
+      title: 'JEE Advanced Multi-Format Practice Pack',
       isPartialArchive: true,
       answerKeysStripped: true,
       keyVersion: AUTHORITATIVE_KEY_VERSION,
       archiveNote:
-        'Curated multi-format sample bank showcasing JEE Advanced partial marking, matrix-match, and integer patterns.',
+        'Multi-format bank showcasing JEE Advanced partial marking (+4/-2; subset), matrix-match, paragraph, and non-negative integer patterns.',
       questionCount: JEE_ADVANCED_PAPER_QUESTIONS.length,
       questions: JEE_ADVANCED_PAPER_QUESTIONS.map(stripQuestionAnswerKeys),
     });
     return;
   }
 
+  if (rawPackId === 'neet-ug-papers') {
+    res.json({
+      packId: 'neet-ug-papers',
+      title: 'NTA NEET (UG) Physics, Chemistry & Biology Pack (+4 / -1)',
+      isPartialArchive: true,
+      answerKeysStripped: true,
+      keyVersion: AUTHORITATIVE_KEY_VERSION,
+      questionCount: NEET_UG_PAPER_QUESTIONS.length,
+      questions: NEET_UG_PAPER_QUESTIONS.map(stripQuestionAnswerKeys),
+    });
+    return;
+  }
+
+  if (rawPackId === 'bitsat-papers') {
+    res.json({
+      packId: 'bitsat-papers',
+      title: 'BITSAT Speed CBT Pack (PCM + English & LR • +3 / -1)',
+      isPartialArchive: true,
+      answerKeysStripped: true,
+      keyVersion: AUTHORITATIVE_KEY_VERSION,
+      questionCount: BITSAT_PAPER_QUESTIONS.length,
+      questions: BITSAT_PAPER_QUESTIONS.map(stripQuestionAnswerKeys),
+    });
+    return;
+  }
+
   res.json({
-    packId: rawPackId || 'jee-main-shifts',
+    packId: rawPackId || 'jee-main-mock-75',
     title: 'JEE Main 2027 Blueprint 75-Q Practice Simulator Pack',
     isPartialArchive: true,
     answerKeysStripped: true,
     keyVersion: AUTHORITATIVE_KEY_VERSION,
     archiveNote:
-      '75-question blueprint drill generator combining curated reference problems and LearnMate Original practice variants.',
+      '75-question blueprint drill combining curated reference problems and LearnMate Original practice variants.',
     questionCount: CBT_MOCK_QUESTIONS.length,
     questions: CBT_MOCK_QUESTIONS.map(stripQuestionAnswerKeys),
   });
 });
 
 // 2b. Server-side Single Question Answer Verification for Practice Cards & Explorer
-pyqAndCbtRouter.post('/pyq/verify-answer', (req: Request, res: Response) => {
-  const { questionId, selectedOption, selectedOptions, numericalValue } = req.body || {};
-  const id = String(questionId || '').trim();
-  const keyEntry = resolveServerAnswerKey(id);
-  if (!keyEntry) {
-    res.status(404).json({
-      errorCode: 'QUESTION_KEY_NOT_FOUND',
-      message: 'Authoritative server answer key not found for this question ID.',
+pyqAndCbtRouter.post(
+  '/pyq/verify-answer',
+  requireAuthenticatedStudent,
+  verifyAnswerRateLimit,
+  (req: AuthenticatedRequest, res: Response) => {
+    const { questionId, selectedOption, selectedOptions, numericalValue } = req.body || {};
+    const id = String(questionId || '').trim();
+    const keyEntry = resolveServerAnswerKey(id);
+    if (!keyEntry) {
+      res.status(404).json({
+        errorCode: 'QUESTION_KEY_NOT_FOUND',
+        message: 'Authoritative server answer key not found for this question ID.',
+      });
+      return;
+    }
+
+    let isCorrect = false;
+    if (
+      typeof keyEntry.numericalAnswer === 'number' &&
+      numericalValue !== undefined &&
+      numericalValue !== ''
+    ) {
+      const tol = keyEntry.numericalTolerance ?? 0.01;
+      const numVal = Number(numericalValue);
+      isCorrect = Number.isFinite(numVal) && Math.abs(numVal - keyEntry.numericalAnswer) <= tol;
+    } else if (
+      keyEntry.advancedFormat === 'multiple' &&
+      Array.isArray(keyEntry.correctIndices) &&
+      Array.isArray(selectedOptions)
+    ) {
+      const a = [...keyEntry.correctIndices].sort();
+      const b = [...selectedOptions].map(Number).sort();
+      isCorrect = a.length === b.length && a.every((v, idx) => v === b[idx]);
+    } else if (typeof selectedOption === 'number') {
+      isCorrect = selectedOption === keyEntry.correctIndex;
+    }
+
+    res.json({
+      questionId: id,
+      isCorrect,
+      correctIndex: keyEntry.correctIndex,
+      correctIndices: keyEntry.correctIndices,
+      numericalAnswer: keyEntry.numericalAnswer,
+      explanation: keyEntry.explanation,
+      keyVersion: AUTHORITATIVE_KEY_VERSION,
     });
-    return;
   }
-
-  let isCorrect = false;
-  if (
-    typeof keyEntry.numericalAnswer === 'number' &&
-    numericalValue !== undefined &&
-    numericalValue !== ''
-  ) {
-    const tol = keyEntry.numericalTolerance ?? 0.01;
-    const numVal = Number(numericalValue);
-    isCorrect = Number.isFinite(numVal) && Math.abs(numVal - keyEntry.numericalAnswer) <= tol;
-  } else if (
-    keyEntry.advancedFormat === 'multiple' &&
-    Array.isArray(keyEntry.correctIndices) &&
-    Array.isArray(selectedOptions)
-  ) {
-    const a = [...keyEntry.correctIndices].sort();
-    const b = [...selectedOptions].map(Number).sort();
-    isCorrect = a.length === b.length && a.every((v, idx) => v === b[idx]);
-  } else if (typeof selectedOption === 'number') {
-    isCorrect = selectedOption === keyEntry.correctIndex;
-  }
-
-  res.json({
-    questionId: id,
-    isCorrect,
-    correctIndex: keyEntry.correctIndex,
-    correctIndices: keyEntry.correctIndices,
-    numericalAnswer: keyEntry.numericalAnswer,
-    explanation: keyEntry.explanation,
-    keyVersion: AUTHORITATIVE_KEY_VERSION,
-  });
-});
+);
 
 // 3. Server-Verified CBT Grading (/api/cbt/grade)
-pyqAndCbtRouter.post('/cbt/grade', (req: Request, res: Response) => {
-  const {
-    questions,
-    questionIds,
-    attemptType = 'official_mock',
-    responses = {},
-    examMode = 'JEE Main',
-  } = req.body || {};
+pyqAndCbtRouter.post(
+  '/cbt/grade',
+  requireAuthenticatedStudent,
+  cbtGradeRateLimit,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const uid = req.userUid!;
+    const {
+      questions,
+      questionIds,
+      attemptType = 'official_mock',
+      responses = {},
+      examMode = 'JEE Main',
+      convertedTestId,
+      gradingToken,
+      mockTitle,
+      durationMinutes = 180,
+      focusEvents = 0,
+    } = req.body || {};
 
-  const hasQuestions = Array.isArray(questions) && questions.length > 0;
-  const hasIds = Array.isArray(questionIds) && questionIds.length > 0;
-  if (!hasQuestions && !hasIds) {
-    res.status(400).json({
-      errorCode: 'EMPTY_CBT_QUESTIONS',
-      message: 'A non-empty questions or questionIds array is required for server CBT grading.',
-    });
-    return;
+    const hasQuestions = Array.isArray(questions) && questions.length > 0;
+    const hasIds = Array.isArray(questionIds) && questionIds.length > 0;
+    if (!hasQuestions && !hasIds) {
+      res.status(400).json({
+        errorCode: 'EMPTY_CBT_QUESTIONS',
+        message: 'A non-empty questions or questionIds array is required for server CBT grading.',
+      });
+      return;
+    }
+
+    if (typeof responses !== 'object' || responses === null || Array.isArray(responses)) {
+      res.status(400).json({
+        errorCode: 'INVALID_RESPONSES_FORMAT',
+        message: 'responses must be a map keyed by questionId.',
+      });
+      return;
+    }
+
+    let convertedKeysMap: Map<string, AuthoritativeKeyEntry> | null = null;
+    if (typeof convertedTestId === 'string' && /^[a-zA-Z0-9_-]{3,128}$/.test(convertedTestId)) {
+      const storedTest = await adminGetDoc<any>(`users/${uid}/convertedTests`, convertedTestId).catch(
+        () => null
+      );
+      if (storedTest && typeof storedTest.questionsJson === 'string') {
+        try {
+          const parsedQuestions = JSON.parse(storedTest.questionsJson);
+          if (Array.isArray(parsedQuestions)) {
+            convertedKeysMap = new Map();
+            for (const q of parsedQuestions) {
+              if (q && typeof q.id === 'string') {
+                convertedKeysMap.set(q.id, {
+                  id: q.id,
+                  number: Number(q.number || 0),
+                  subject: q.subject || 'Physics',
+                  section: q.section,
+                  chapter: q.chapter || '',
+                  stem: q.stem || '',
+                  options: Array.isArray(q.options) ? q.options : [],
+                  examType: q.examType,
+                  advancedFormat: q.advancedFormat,
+                  correctIndex: Number(q.correctIndex ?? 0),
+                  correctIndices: q.correctIndices,
+                  numericalAnswer: q.numericalAnswer,
+                  numericalTolerance: q.numericalTolerance,
+                  explanation: String(q.explanation || ''),
+                });
+              }
+            }
+          }
+        } catch {
+          convertedKeysMap = null;
+        }
+      }
+    }
+
+    try {
+      const graded = gradeCbtAttemptOnServer({
+        questions: hasQuestions ? questions : undefined,
+        questionIds: hasIds ? questionIds : undefined,
+        attemptType: attemptType === 'custom_drill' ? 'custom_drill' : 'official_mock',
+        responses,
+        examMode,
+        gradingToken: typeof gradingToken === 'string' ? gradingToken : undefined,
+        convertedKeysMap,
+      });
+
+      const attemptId = `mock_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const mappedExamType =
+        examMode === 'JEE Advanced'
+          ? 'Advanced'
+          : examMode === 'NEET UG'
+          ? 'NEET UG'
+          : examMode === 'BITSAT'
+          ? 'BITSAT'
+          : 'Main';
+      const nowIso = graded.verifiedAtIso;
+
+      void adminSetDoc(`users/${uid}/mockAttempts`, attemptId, {
+        userId: uid,
+        mockTitle: String(mockTitle || `${examMode} CBT Mock`).slice(0, 190),
+        examType: mappedExamType,
+        examVersion: 'jee-main-2027-paper1',
+        score: Math.max(-100, Math.min(720, Math.round(graded.summary.totalScore))),
+        maxMarks: Math.max(4, Math.min(720, Math.round(graded.summary.maxScore || 300))),
+        accuracy: Math.max(0, Math.min(100, Number(graded.summary.accuracyPct || 0))),
+        durationMinutes: Math.max(1, Math.min(360, Math.round(Number(durationMinutes) || 180))),
+        correctCount: graded.summary.correctCount ?? 0,
+        incorrectCount: graded.summary.incorrectCount ?? 0,
+        skippedCount: graded.summary.unansweredCount ?? 0,
+        focusEvents: Math.max(0, Math.min(1000, Math.round(Number(focusEvents) || 0))),
+        summaryReport: JSON.stringify({
+          estimatedPercentile: graded.estimatedPercentile,
+          estimatedRankBand: graded.estimatedRankBand,
+          subjectBreakdown: graded.subjectBreakdown,
+          verifiedAtIso: nowIso,
+        }).slice(0, 19000),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }).catch(() => {});
+
+      res.json({
+        attemptId,
+        ...graded,
+      });
+    } catch (err: any) {
+      res.status(err?.statusCode || 400).json({
+        errorCode: err?.errorCode || 'CBT_GRADING_FAILED',
+        message: err?.message || 'Unable to grade CBT attempt against server keys.',
+      });
+    }
   }
-
-  if (typeof responses !== 'object' || responses === null || Array.isArray(responses)) {
-    res.status(400).json({
-      errorCode: 'INVALID_RESPONSES_FORMAT',
-      message: 'responses must be a map keyed by questionId.',
-    });
-    return;
-  }
-
-  try {
-    const graded = gradeCbtAttemptOnServer({
-      questions: hasQuestions ? questions : undefined,
-      questionIds: hasIds ? questionIds : undefined,
-      attemptType: attemptType === 'custom_drill' ? 'custom_drill' : 'official_mock',
-      responses,
-      examMode,
-    });
-
-    res.json(graded);
-  } catch (err: any) {
-    res.status(err?.statusCode || 400).json({
-      errorCode: err?.errorCode || 'CBT_GRADING_FAILED',
-      message: err?.message || 'Unable to grade CBT attempt against server keys.',
-    });
-  }
-});
+);
 
 // 4. Question / PYQ Issue Reporting Workflow (/api/pyq/report-issue) — Persisted via firestoreAdminStore
 pyqAndCbtRouter.post(
@@ -439,10 +573,7 @@ pyqAndCbtRouter.post(
         }
         if (typeof page?.imageBase64 === 'string' && page.imageBase64.trim()) {
           const cleanBase64 = page.imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
-          const mime =
-            typeof page?.mimeType === 'string' && page.mimeType.startsWith('image/')
-              ? page.mimeType
-              : 'image/jpeg';
+          const mime = normalizeRasterImageMime(page?.mimeType) || 'image/jpeg';
           contentParts.push({
             inlineData: { mimeType: mime, data: cleanBase64 },
           });
@@ -457,10 +588,7 @@ pyqAndCbtRouter.post(
           const cleanBase64 = String(keyImg.imageBase64)
             .replace(/^data:[^;]+;base64,/, '')
             .trim();
-          const mime =
-            typeof keyImg.mimeType === 'string' && keyImg.mimeType.startsWith('image/')
-              ? keyImg.mimeType
-              : 'image/jpeg';
+          const mime = normalizeRasterImageMime(keyImg.mimeType) || 'image/jpeg';
           contentParts.push({
             inlineData: { mimeType: mime, data: cleanBase64 },
           });
@@ -499,19 +627,30 @@ pyqAndCbtRouter.post(
         required: ['questions'],
       };
 
-      const models = buildThinkingFallbackChain();
+      const routingCfg = getModelRoutingConfig();
+      const models = [routingCfg.fast, ALLOWED_GEMINI_MODELS.intermediate, routingCfg.thinking];
       const { result, modelUsed, fallbackUsed } = await generateWithModelFallback(
         models,
         (model) =>
-          ai.models.generateContent({
-            model,
-            contents: contentParts,
-            config: {
-              temperature: 0.1,
-              responseMimeType: 'application/json',
-              responseSchema,
-            },
-          })
+          Promise.race([
+            ai.models.generateContent({
+              model,
+              contents: contentParts,
+              config: {
+                temperature: 0.1,
+                responseMimeType: 'application/json',
+                responseSchema,
+              },
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => {
+                const timeoutErr: any = new Error('Model conversion timeout after 25s');
+                timeoutErr.statusCode = 504;
+                timeoutErr.errorCode = 'MODEL_TIMEOUT';
+                reject(timeoutErr);
+              }, 25_000)
+            ),
+          ])
       );
 
       const parsedPayload = parseModelJsonPayload(result.text || '');
@@ -520,14 +659,16 @@ pyqAndCbtRouter.post(
         pattern: safePattern,
         attachedAnswerKeyText: cleanAnswerKeyText,
         questionNumberOffset: Number(questionNumberOffset || 0),
-        batchIdPrefix: `conv-${crypto.randomUUID().slice(0, 8)}`,
+        batchIdPrefix: `conv-${crypto.randomBytes(4).toString('hex')}`,
       });
+      const gradingToken = signConvertedPaperKeys(normalized.questions);
 
       res.json({
         ok: true,
         pattern: safePattern,
         questions: normalized.questions,
         summary: normalized.summary,
+        gradingToken,
         modelUsed,
         fallbackUsed,
       });

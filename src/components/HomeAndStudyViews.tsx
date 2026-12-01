@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   CheckCircle2,
   Plus,
@@ -49,6 +49,7 @@ import {
 } from '../data/jeeInitialContent';
 import { ThreeSceneCanvas, Preset3DId } from './ThreeSceneCanvas';
 import { MathRichText } from './MathRichText';
+import { isAllowedRasterImageFile, RASTER_IMAGE_ACCEPT } from '../utils/rasterUploadGuard';
 import {
   CBTQuestion,
   CanvasVectorStroke,
@@ -147,6 +148,7 @@ interface HomeDashboardProps {
   onOpenProgress: () => void;
   onOpenAddMaterial: (tab: 'pdf' | 'photo' | 'youtube' | 'text' | 'drive') => void;
   onOpenStudyTools: () => void;
+  onStartTaskFocus?: (task: StudyTaskItem) => void;
 }
 
 export const HomeDashboardView: React.FC<HomeDashboardProps> = ({
@@ -171,6 +173,7 @@ export const HomeDashboardView: React.FC<HomeDashboardProps> = ({
   onOpenProgress,
   onOpenAddMaterial,
   onOpenStudyTools,
+  onStartTaskFocus,
 }) => {
   const [workspaceMode, setWorkspaceMode] = useState<'daily' | 'subjects'>('daily');
   const [newTaskTitle, setNewTaskTitle] = useState('');
@@ -278,7 +281,12 @@ export const HomeDashboardView: React.FC<HomeDashboardProps> = ({
 
   const handleDoubtPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+    if (!isAllowedRasterImageFile(file)) {
+      setDoubtError('Unsupported file format. Please upload a PNG, JPG, or WEBP image.');
+      return;
+    }
     setDoubtLoading(true);
     setDoubtError(null);
     setDoubtResponse(null);
@@ -685,7 +693,9 @@ export const HomeDashboardView: React.FC<HomeDashboardProps> = ({
                         <button
                           type="button"
                           onClick={() =>
-                            task.title.toLowerCase().includes('pyq')
+                            onStartTaskFocus
+                              ? onStartTaskFocus(task)
+                              : task.title.toLowerCase().includes('pyq')
                               ? onOpenPractice()
                               : onOpenStudyWorkbench()
                           }
@@ -997,7 +1007,7 @@ export const HomeDashboardView: React.FC<HomeDashboardProps> = ({
                       <span>Photo OCR</span>
                       <input
                         type="file"
-                        accept="image/*"
+                        accept={RASTER_IMAGE_ACCEPT}
                         onChange={handleDoubtPhotoUpload}
                         className="hidden"
                       />
@@ -1087,6 +1097,8 @@ interface StudyViewProps {
     chapterName: string,
     customQuestions?: CBTQuestion[]
   ) => void;
+  completedChapterIds?: string[];
+  onToggleCompletedChapter?: (chapterId: string) => void;
 }
 
 export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
@@ -1103,6 +1115,8 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
   onAddQuickSheetMaterial,
   onOpenVoiceTutor,
   onLaunchInstantPractice,
+  completedChapterIds,
+  onToggleCompletedChapter,
 }) => {
   const [subTab, setSubTab] = useState<
     'Syllabus' | 'Chapter Notes' | 'My Materials' | 'AI Tutor' | 'Create' | 'Resources'
@@ -1124,13 +1138,27 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
   const [syllabusFilter, setSyllabusFilter] = useState<
     'All' | 'High Weightage' | 'Completed' | 'Pending'
   >('All');
-  const [completedChapters, setCompletedChapters] = useState<Record<string, boolean>>(() => {
-    const map: Record<string, boolean> = {};
-    JEE_SYLLABUS_DATA.forEach((item) => {
-      map[item.id] = item.defaultCompleted;
-    });
-    return map;
-  });
+  const [localCompletedChapters, setLocalCompletedChapters] = useState<Record<string, boolean>>({});
+  const completedChapters = useMemo(() => {
+    if (completedChapterIds) {
+      const map: Record<string, boolean> = {};
+      completedChapterIds.forEach((id) => {
+        map[id] = true;
+      });
+      return map;
+    }
+    return localCompletedChapters;
+  }, [completedChapterIds, localCompletedChapters]);
+  const toggleChapterDone = (chapterId: string) => {
+    if (onToggleCompletedChapter) {
+      onToggleCompletedChapter(chapterId);
+    } else {
+      setLocalCompletedChapters((prev) => ({
+        ...prev,
+        [chapterId]: !prev[chapterId],
+      }));
+    }
+  };
   const [showAiPlannerDrawer, setShowAiPlannerDrawer] = useState(false);
 
   // My Materials sub-tab search & filter state
@@ -1621,6 +1649,22 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
                   kind: 'animated_lesson',
                   animatedSvg: animSvg,
                   videoUrl: vidUrl,
+                  keyframes: [
+                    {
+                      timeSec: 0,
+                      title: 'Concept Setup',
+                      formula: '',
+                      visualCue: autoPrompt,
+                      caption: autoPrompt,
+                    },
+                    {
+                      timeSec: 5,
+                      title: 'Dynamic Derivation',
+                      formula: '',
+                      visualCue: 'Visual breakdown synchronized from AI Tutor.',
+                      caption: 'Visual breakdown synchronized from AI Tutor.',
+                    },
+                  ],
                 })
               : vidUrl,
             resolutionOrRatio: '16:9',
@@ -1794,7 +1838,11 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-1">
               {(['Physics', 'Chemistry', 'Mathematics'] as const).map((subj) => {
-                const subjRows = JEE_SYLLABUS_DATA.filter((s) => s.subject === subj);
+                const subjRows = JEE_SYLLABUS_DATA.filter(
+                  (s) =>
+                    s.subject === subj &&
+                    (syllabusExam === 'Advanced' || s.examScope !== 'Advanced-Only')
+                );
                 const doneCount = subjRows.filter((s) => completedChapters[s.id]).length;
                 const pct = Math.round((doneCount / Math.max(1, subjRows.length)) * 100);
                 return (
@@ -1902,6 +1950,7 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-[#E2E8F0] dark:divide-white/[0.08]">
                   {JEE_SYLLABUS_DATA.filter((item) => {
+                    if (syllabusExam === 'Main' && item.examScope === 'Advanced-Only') return false;
                     if (item.subject !== syllabusSubject) return false;
                     if (syllabusFilter === 'High Weightage' && item.weightage !== 'High')
                       return false;
@@ -1916,12 +1965,7 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
                           <input
                             type="checkbox"
                             checked={isDone}
-                            onChange={() =>
-                              setCompletedChapters((prev) => ({
-                                ...prev,
-                                [item.id]: !prev[item.id],
-                              }))
-                            }
+                            onChange={() => toggleChapterDone(item.id)}
                             aria-label={`Mark ${item.chapter} completed`}
                             className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 accent-[#2563EB] cursor-pointer mt-0.5"
                           />
@@ -1936,9 +1980,9 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
                           >
                             {item.chapter}
                           </div>
-                          <p className="text-[11px] text-slate-500 leading-relaxed">
-                            {item.unitSummary}
-                          </p>
+                          <div className="text-[11px] text-slate-500 dark:text-[#94A3B8] leading-relaxed">
+                            <MathRichText content={item.unitSummary} inline />
+                          </div>
                         </td>
                         <td className="py-3.5 px-4 align-top tabular-nums text-[#475569] dark:text-[#94A3B8]">
                           {item.classLevel}
@@ -2636,7 +2680,7 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
                               selectedMaterial.chapter
                             );
                             const embedSrc = videoId
-                              ? `https://www.youtube.com/embed/${videoId}${
+                              ? `https://www.youtube-nocookie.com/embed/${videoId}${
                                   youtubeSeekSeconds > 0
                                     ? `?start=${youtubeSeekSeconds}&autoplay=1`
                                     : ''
@@ -2651,6 +2695,8 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
                                       src={embedSrc}
                                       title={selectedMaterial.title}
                                       className="w-full h-full"
+                                      referrerPolicy="strict-origin-when-cross-origin"
+                                      sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
                                       allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                                       allowFullScreen
                                     />
@@ -2724,11 +2770,12 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
                             <div className="space-y-3">
                               {selectedMaterial.originalFileUrl &&
                               (selectedMaterial.originalFileUrl.startsWith('data:application/pdf') ||
-                                selectedMaterial.originalFileUrl.startsWith('http') ||
                                 selectedMaterial.originalFileUrl.startsWith('blob:')) ? (
                                 <iframe
                                   src={selectedMaterial.originalFileUrl}
                                   title={`Original PDF: ${selectedMaterial.title}`}
+                                  sandbox="allow-downloads allow-same-origin"
+                                  referrerPolicy="no-referrer"
                                   className="w-full h-[460px] rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] bg-white"
                                 />
                               ) : null}

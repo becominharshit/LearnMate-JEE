@@ -4,6 +4,7 @@ import {
   safeEvaluateMathExpression,
   validateMathSyntax,
 } from './safeMathParser';
+import { EXPANDED_NTA_58_CHAPTERS } from '../data/expandedNta58Chapters';
 
 export { evaluateMathDetailed, validateMathSyntax };
 export type { AngleMode };
@@ -104,6 +105,7 @@ export interface ConvertedTestRecord {
   sourceMode: 'pdf' | 'photos';
   pageCount: number;
   hasAttachedAnswerKey: boolean;
+  gradingToken?: string;
   createdAtIso: string;
   updatedAtIso: string;
 }
@@ -604,19 +606,39 @@ export function findCurveIntersections(
 export function factorial(n: number): number {
   if (n < 0 || !Number.isInteger(n)) return NaN;
   if (n === 0 || n === 1) return 1;
+  if (n > 170) return Infinity;
   let res = 1;
-  for (let i = 2; i <= Math.min(n, 170); i++) res *= i;
+  for (let i = 2; i <= n; i++) res *= i;
+  return res;
+}
+
+function factorialBigInt(n: number): bigint {
+  let res = 1n;
+  for (let i = 2n; i <= BigInt(n); i += 1n) {
+    res *= i;
+  }
   return res;
 }
 
 export function computeCombination(n: number, r: number): number {
-  if (r < 0 || n < 0 || r > n) return 0;
-  return Math.round(factorial(n) / (factorial(r) * factorial(n - r)));
+  if (!Number.isInteger(n) || !Number.isInteger(r) || r < 0 || n < 0 || r > n) return 0;
+  const k = Math.min(r, n - r);
+  let num = 1n;
+  for (let i = 0; i < k; i++) {
+    num *= BigInt(n - i);
+  }
+  const den = factorialBigInt(k);
+  const val = num / den;
+  return Number(val);
 }
 
 export function computePermutation(n: number, r: number): number {
-  if (r < 0 || n < 0 || r > n) return 0;
-  return Math.round(factorial(n) / factorial(n - r));
+  if (!Number.isInteger(n) || !Number.isInteger(r) || r < 0 || n < 0 || r > n) return 0;
+  let num = 1n;
+  for (let i = 0; i < r; i++) {
+    num *= BigInt(n - i);
+  }
+  return Number(num);
 }
 
 export function computeDeterminant3x3(m: number[][]): number {
@@ -964,8 +986,44 @@ export function generateChapterShardZ(
   chapter: string,
   subject: 'Physics' | 'Chemistry' | 'Mathematics'
 ): ChapterShardTask[] {
+  const normalizedTarget = chapter.trim().toLowerCase();
+  const matchedNtaChapter =
+    EXPANDED_NTA_58_CHAPTERS.find(
+      (c) => c.subject === subject && c.chapterName.toLowerCase() === normalizedTarget
+    ) ||
+    EXPANDED_NTA_58_CHAPTERS.find(
+      (c) =>
+        c.subject === subject &&
+        (normalizedTarget.includes(c.chapterName.toLowerCase()) ||
+          c.chapterName.toLowerCase().includes(normalizedTarget))
+    );
+
+  const decorateShardsWithChapterMeta = (base: ChapterShardTask[]): ChapterShardTask[] => {
+    if (!matchedNtaChapter) return base;
+    return base.map((shard, idx) => {
+      const ntaMicroShard = matchedNtaChapter.microShards?.[idx];
+      const formulaList = matchedNtaChapter.keyFormulasLatex || [];
+      const chapterFormula =
+        formulaList[idx] ||
+        (formulaList.length > 0 ? formulaList.slice(0, 2).join(', \\quad ') : '');
+      const formattedHook = chapterFormula
+        ? chapterFormula.includes('$')
+          ? chapterFormula
+          : `$$${chapterFormula}$$`
+        : shard.formulaHook;
+      return {
+        ...shard,
+        title:
+          ntaMicroShard?.title ||
+          `ShardZ #${idx + 1}: ${matchedNtaChapter.unitName} in ${matchedNtaChapter.chapterName}`,
+        focusConcept: ntaMicroShard?.activeRecallPrompt || shard.focusConcept,
+        formulaHook: formattedHook,
+      };
+    });
+  };
+
   if (subject === 'Physics') {
-    return [
+    return decorateShardsWithChapterMeta([
       {
         id: `shard-${chapter}-1`,
         shardNumber: 1,
@@ -1101,11 +1159,11 @@ export function generateChapterShardZ(
           },
         ],
       },
-    ];
+    ]);
   }
 
   if (subject === 'Chemistry') {
-    return [
+    return decorateShardsWithChapterMeta([
       {
         id: `shard-${chapter}-1`,
         shardNumber: 1,
@@ -1207,11 +1265,11 @@ export function generateChapterShardZ(
         masteryQuestions: [
           {
             id: `sq-${chapter}-3-1`,
-            prompt: `Among $\\text{NH}_3$, $\\text{PH}_3$, $\\text{AsH}_3$, and $\\text{SbH}_3$, which hydride has the highest boiling point due to intermolecular hydrogen bonding?`,
-            options: ['$\\text{PH}_3$', '$\\text{AsH}_3$', '$\\text{SbH}_3$', '$\\text{NH}_3$'],
+            prompt: `Which of the following Group-15 hydrides has the highest normal boiling point (NCERT order $\\text{PH}_3 < \\text{AsH}_3 < \\text{NH}_3 < \\text{SbH}_3 < \\text{BiH}_3$)?`,
+            options: ['$\\text{NH}_3$', '$\\text{PH}_3$', '$\\text{SbH}_3$', '$\\text{BiH}_3$'],
             correctIndex: 3,
             explanation:
-              'Strong intermolecular $\\text{N–H}\\cdots\\text{N}$ hydrogen bonding elevates the boiling point of $\\text{NH}_3$ above $\\text{PH}_3$ and $\\text{AsH}_3$.',
+              'Strong intermolecular $\\text{N–H}\\cdots\\text{N}$ hydrogen bonding raises the boiling point of $\\text{NH}_3$ ($238.5\\text{ K}$) above $\\text{PH}_3$ ($185.5\\text{ K}$) and $\\text{AsH}_3$ ($210.6\\text{ K}$), whereas stronger van der Waals forces due to higher molecular mass give $\\text{SbH}_3$ ($254.6\\text{ K}$) and $\\text{BiH}_3$ ($290\\text{ K}$) the highest boiling points overall: $\\text{PH}_3 < \\text{AsH}_3 < \\text{NH}_3 < \\text{SbH}_3 < \\text{BiH}_3$.',
           },
           {
             id: `sq-${chapter}-3-2`,
@@ -1236,10 +1294,10 @@ export function generateChapterShardZ(
           },
         ],
       },
-    ];
+    ]);
   }
 
-  return [
+  return decorateShardsWithChapterMeta([
     {
       id: `shard-${chapter}-1`,
       shardNumber: 1,
@@ -1360,7 +1418,7 @@ export function generateChapterShardZ(
         },
       ],
     },
-  ];
+  ]);
 }
 
 export interface AutoDetectedMaterialClassification {
@@ -1998,7 +2056,12 @@ export function detectJeeSubjectAndChapter(
       chapterScore += 8;
     }
     for (const kw of item.keywords) {
-      if (combined.includes(kw.toLowerCase())) {
+      const k = kw.toLowerCase();
+      const matched =
+        k.length <= 4 || /^[a-z0-9]+$/i.test(k)
+          ? new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(combined)
+          : combined.includes(k);
+      if (matched) {
         chapterScore += 3;
       }
     }
@@ -2367,6 +2430,77 @@ export interface CustomTestFilterOptions {
 }
 
 /**
+ * Normalizes disparate chapter spellings across JEE Syllabus, question banks, and analytics
+ * (e.g., "Electrostatics & Capacitors" vs "Electrostatics, Gauss's Law, Potential & Capacitors")
+ * into a canonical bucket key for reliable filtering and remediation drills.
+ */
+export function canonicalizeNtaChapter(rawChapter: string): string {
+  const s = (rawChapter || '').toLowerCase().trim();
+  if (!s) return '';
+  const rules: Array<[RegExp, string]> = [
+    [/units|dimension|error analysis|measurement/, 'units-and-dimensions'],
+    [/kinematics|projectile|motion in a straight|relative velocity/, 'kinematics'],
+    [/laws of motion|friction|circular motion|newton/, 'laws-of-motion'],
+    [/work.*energy|collision|centre of mass|center of mass|impulse/, 'work-energy-com'],
+    [/rotational|moment of inertia|torque|rolling|rigid body/, 'rotational-motion'],
+    [/gravitation|kepler|orbital|escape velocity/, 'gravitation'],
+    [/solid|fluid|viscosity|bernoulli|surface tension|elasticity|properties of matter/, 'properties-of-matter'],
+    [/thermo.*ktg|kinetic theory|thermodynamics|carnot|isobaric|adiabatic/, 'thermodynamics'],
+    [/oscillation|shm|simple harmonic/, 'shm'],
+    [/wave|sound|organ pipe|standing wave/, 'waves-and-sound'],
+    [/electrostatic|gauss|electric dipole|capacit/, 'electrostatics-and-capacitors'],
+    [/current electricity|kirchhoff|wheatstone|ohms|resistor/, 'current-electricity'],
+    [/magnetic effect|moving charge|biot|ampere|magnetism/, 'magnetism'],
+    [/electromagnetic induction|emi|alternating current|lcr|resonance|ac circuit/, 'emi-and-ac'],
+    [/electromagnetic wave|em wave/, 'em-waves'],
+    [/optics|young|double.?slit|lens|mirror|prism|diffraction|polarization/, 'ray-and-wave-optics'],
+    [/dual nature|photoelectric|bohr|atom|nuclei|semiconductor|diode|modern physics/, 'modern-physics'],
+    [/atomic structure|radial node|quantum number|bohr model/, 'atomic-structure'],
+    [/chemical bonding|vsepr|mot|hybridi/, 'chemical-bonding'],
+    [/mole concept|redox|stoichiometry|basic concepts/, 'mole-concept-redox'],
+    [/solution|colligative|freezing point|boiling point|molarity|henry/, 'solutions'],
+    [/equilibrium|bronsted|conjugate|ph|ksp/, 'equilibrium'],
+    [/electrochemistry|nernst|faraday|kohlrausch|cell/, 'electrochemistry'],
+    [/chemical kinetics|half-life|first-order|rate constant/, 'chemical-kinetics'],
+    [/periodicity|classification of elements|electron gain enthalpy|pauling/, 'periodicity'],
+    [/p-block|p block|hydride|group.?15|group.?13|inert pair/, 'p-block'],
+    [/d\s*&\s*f|d-block|f-block|transition|lanthanoid/, 'd-and-f-block'],
+    [/coordination|cfse|crystal field|ligand|werner/, 'coordination-compounds'],
+    [/goc|general organic|carbocation|isomerism|hyperconjugation|inductive/, 'goc'],
+    [/hydrocarbon|ozonolysis|alkene|alkyne|alkane|markovnikov/, 'hydrocarbons'],
+    [/haloak|haloalkane|haloarene|sn1|sn2|dow/, 'haloalkanes-haloarenes'],
+    [/alcohol|phenol|ether|lucas/, 'alcohols-phenols-ethers'],
+    [/aldehyde|ketone|carboxylic|cannizzaro|aldol/, 'aldehydes-ketones-acids'],
+    [/amine|diazonium|gabriel|carbylamine/, 'amines'],
+    [/biomolecule|dna|rna|uracil|chargaff|protein/, 'biomolecules'],
+    [/practical.*chem|qualitative|flame|test/, 'practical-chemistry'],
+    [/sets.*relation|function/, 'sets-relations-functions'],
+    [/complex number|argand|quadratic/, 'complex-and-quadratic'],
+    [/matri|determinant|adjoint|cramer/, 'matrices-and-determinants'],
+    [/permutation|combination|circular arrangement/, 'permutations-and-combinations'],
+    [/binomial/, 'binomial-theorem'],
+    [/sequence|series|progression|geometric/, 'sequences-and-series'],
+    [/limit|continuity|differentiability/, 'limits-continuity-differentiability'],
+    [/application of derivative|maxima|minima|tangent|normal|monotonic/, 'aod'],
+    [/indefinite integration|antiderivative/, 'indefinite-integration'],
+    [/definite integration|area under|king/, 'definite-integration'],
+    [/differential equation|integrating factor|variable separable/, 'differential-equations'],
+    [/straight line|circle|locus/, 'straight-lines-and-circles'],
+    [/conic|parabola|ellipse|hyperbola|latus rectum|eccentricity/, 'conic-sections'],
+    [/vector|3d geometry|orthogonal|skew/, 'vectors-and-3d'],
+    [/statistic|variance|standard deviation|mean/, 'statistics'],
+    [/probabilit|bayes|dice|conditional/, 'probability'],
+    [/trigonometr|inverse trig|principal value/, 'trigonometry'],
+    [/english|logical reasoning|vocabulary|ephemeral/, 'english-and-lr'],
+    [/botany|zoology|genetics|physiology|photosynthesis|restriction|biotech/, 'biology-neet'],
+  ];
+  for (const [re, canonical] of rules) {
+    if (re.test(s)) return canonical;
+  }
+  return s.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+}
+
+/**
  * Strictly filters custom test question candidates without any silent fallbacks.
  * Returns [] whenever the intersection of subject, chapter, difficulty, and format is empty.
  */
@@ -2392,9 +2526,16 @@ export function filterCustomTestQuestions(opts: CustomTestFilterOptions): CBTQue
   if (selectedChapters.length > 0) {
     pool = pool.filter((q) => {
       const qNorm = q.chapter.trim().toLowerCase();
+      const qCanon = canonicalizeNtaChapter(q.chapter);
       return selectedChapters.some((ch) => {
         const selNorm = ch.trim().toLowerCase();
-        return qNorm === selNorm || qNorm.includes(selNorm) || selNorm.includes(qNorm);
+        const selCanon = canonicalizeNtaChapter(ch);
+        return (
+          qNorm === selNorm ||
+          qNorm.includes(selNorm) ||
+          selNorm.includes(qNorm) ||
+          (qCanon !== '' && selCanon !== '' && qCanon === selCanon)
+        );
       });
     });
   }

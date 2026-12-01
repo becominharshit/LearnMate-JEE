@@ -4,13 +4,16 @@ import {
   CBTQuestion,
   CBTMockSummary,
   calculateCBTMockScore,
+  evaluateSingleQuestionMarks,
   QuestionResponseState,
   ExamTrack,
 } from '../utils/jeeEngine';
 import { redactSensitiveText } from './middleware/authAndSecurity';
 import {
   AUTHORITATIVE_KEY_VERSION,
+  AuthoritativeKeyEntry,
   resolveServerAnswerKey,
+  verifyConvertedPaperKeys,
 } from './data/authoritativeAnswerKeys';
 
 export const ALLOWED_GEMINI_MODELS = {
@@ -26,8 +29,8 @@ export const ALLOWED_GEMINI_MODELS = {
   transcribe: 'gemini-3.5-transcribe',
   tts: 'gemini-3.8-flash-tts',
   live: 'gemini-3.8-live',
-  musicClip: 'lyria-3-clip-preview',
-  musicPro: 'lyria-3-pro-preview',
+  musicClip: 'lyria-3.5',
+  musicPro: 'lyria-3.5',
 } as const;
 
 const LEGACY_BLOCKED_RE = /gemini-1\.5|gemini-2\.0|gemini-2\.5|^gemini-pro/i;
@@ -60,6 +63,7 @@ export function getModelRoutingConfig() {
     transcribe: resolveConfiguredModel(process.env.GEMINI_MODEL_TRANSCRIBE, ALLOWED_GEMINI_MODELS.transcribe),
     tts: resolveConfiguredModel(process.env.GEMINI_MODEL_TTS, ALLOWED_GEMINI_MODELS.tts),
     live: resolveConfiguredModel(process.env.GEMINI_MODEL_LIVE, ALLOWED_GEMINI_MODELS.live),
+    music: resolveConfiguredModel(process.env.GEMINI_MODEL_MUSIC, ALLOWED_GEMINI_MODELS.musicClip),
   };
 }
 
@@ -195,16 +199,27 @@ export function sendStructuredUpstreamError(
   res.status(statusCode).json({
     errorCode,
     message: isRateLimit
-      ? 'The AI Tutor is experiencing high request volume right now. Please wait a few seconds and click Retry.'
-      : `AI service temporarily unavailable (${rawMessage.slice(0, 180)}). Please click Retry.`,
+      ? 'The AI service is experiencing high request volume right now. Please wait a few seconds and retry.'
+      : 'AI service is temporarily unavailable. Please retry in a few moments.',
     retryAfterSeconds,
     requestId,
   });
 }
 
+export interface ServerSubjectBreakdownItem {
+  score: number;
+  maxMarks: number;
+  correct: number;
+  incorrect: number;
+  skipped: number;
+}
+
 export interface ServerVerifiedCbtGradeResult {
   summary: CBTMockSummary;
   scaledScoreOutOf300: number;
+  estimatedPercentile: number;
+  estimatedRankBand: string;
+  subjectBreakdown: Record<string, ServerSubjectBreakdownItem>;
   verifiedAtIso: string;
   examMode: ExamTrack;
   keyVersion: string;
@@ -215,8 +230,80 @@ export interface ServerVerifiedCbtGradeResult {
       correctIndices?: number[];
       numericalAnswer?: number;
       explanation: string;
+      userAnswerLabel: string;
+      correctAnswerLabel: string;
     }
   >;
+}
+
+function estimatePercentileFromScaledScore(scoreOutOf300: number): {
+  percentile: number;
+  rankBand: string;
+} {
+  const brackets: Array<[number, number]> = [
+    [-75, 1.0],
+    [0, 18.0],
+    [40, 58.0],
+    [80, 82.5],
+    [110, 91.2],
+    [140, 95.6],
+    [170, 97.9],
+    [200, 99.15],
+    [230, 99.65],
+    [260, 99.91],
+    [285, 99.98],
+    [300, 99.99],
+  ];
+  const clamped = Math.max(-75, Math.min(300, scoreOutOf300));
+  let percentile = 18.0;
+  for (let i = 0; i < brackets.length - 1; i++) {
+    const [s1, p1] = brackets[i];
+    const [s2, p2] = brackets[i + 1];
+    if (clamped >= s1 && clamped <= s2) {
+      const ratio = (clamped - s1) / Math.max(1, s2 - s1);
+      percentile = Number((p1 + ratio * (p2 - p1)).toFixed(2));
+      break;
+    }
+  }
+  const approxRank = Math.max(1, Math.round(((100 - percentile) / 100) * 14_00_000));
+  const bandLow = Math.max(1, Math.round(approxRank * 0.85));
+  const bandHigh = Math.max(bandLow + 50, Math.round(approxRank * 1.15));
+  const rankBand =
+    approxRank <= 500
+      ? `Top 500 (~${approxRank.toLocaleString('en-IN')})`
+      : `${bandLow.toLocaleString('en-IN')} – ${bandHigh.toLocaleString('en-IN')} (Est. 14L Pool)`;
+  return { percentile, rankBand };
+}
+
+function formatAnswerLabel(q: CBTQuestion, r?: QuestionResponseState): { user: string; correct: string } {
+  const isNum = q.advancedFormat === 'numerical' || q.options.length === 0;
+  const isMulti = q.advancedFormat === 'multiple' || Boolean(q.correctIndices?.length);
+  const optLetter = (idx: number) => `(${String.fromCharCode(65 + idx)})`;
+
+  let correct = '';
+  if (isNum) {
+    correct = typeof q.numericalAnswer === 'number' ? String(q.numericalAnswer) : 'N/A';
+  } else if (isMulti && q.correctIndices?.length) {
+    correct = q.correctIndices.map(optLetter).join(', ');
+  } else if (q.correctIndex >= 0) {
+    const text = q.options[q.correctIndex] || '';
+    correct = `${optLetter(q.correctIndex)}${text ? ` ${text}` : ''}`;
+  } else {
+    correct = 'N/A';
+  }
+
+  let user = 'Unattempted';
+  if (r) {
+    if (isNum && typeof r.numericalValue === 'string' && r.numericalValue.trim() !== '') {
+      user = r.numericalValue.trim();
+    } else if (isMulti && Array.isArray(r.selectedOptions) && r.selectedOptions.length > 0) {
+      user = r.selectedOptions.map(optLetter).join(', ');
+    } else if (typeof r.selectedOption === 'number' && r.selectedOption >= 0) {
+      const text = q.options[r.selectedOption] || '';
+      user = `${optLetter(r.selectedOption)}${text ? ` ${text}` : ''}`;
+    }
+  }
+  return { user, correct };
 }
 
 export function gradeCbtAttemptOnServer(params: {
@@ -225,15 +312,21 @@ export function gradeCbtAttemptOnServer(params: {
   attemptType?: 'official_mock' | 'custom_drill';
   responses: Record<string, QuestionResponseState>;
   examMode?: ExamTrack;
+  gradingToken?: string;
+  convertedKeysMap?: Map<string, AuthoritativeKeyEntry> | null;
 }): ServerVerifiedCbtGradeResult {
   const examMode: ExamTrack = params.examMode || 'JEE Main';
   const attemptType = params.attemptType || 'official_mock';
+  const tokenKeysMap = params.gradingToken
+    ? verifyConvertedPaperKeys(params.gradingToken)
+    : null;
+  const extraKeysMap = params.convertedKeysMap || tokenKeysMap;
 
   const sourceQuestions: CBTQuestion[] =
     params.questions && params.questions.length > 0
       ? params.questions
       : (params.questionIds || []).map((qid, idx) => {
-          const entry = resolveServerAnswerKey(qid);
+          const entry = resolveServerAnswerKey(qid) || extraKeysMap?.get(qid);
           if (!entry) {
             const err: any = new Error(`Unknown official question ID: ${qid}`);
             err.statusCode = 400;
@@ -260,51 +353,76 @@ export function gradeCbtAttemptOnServer(params: {
 
   const authoritativeQuestions: CBTQuestion[] = sourceQuestions.map((q) => {
     const baseId = attemptType === 'custom_drill' ? q.id.split('__copy_')[0] : q.id;
-    const authEntry = resolveServerAnswerKey(q.id) || (baseId !== q.id ? resolveServerAnswerKey(baseId) : undefined);
-    if (attemptType === 'official_mock' && !authEntry) {
+    const authEntry =
+      resolveServerAnswerKey(q.id) ||
+      (baseId !== q.id ? resolveServerAnswerKey(baseId) : undefined) ||
+      extraKeysMap?.get(q.id) ||
+      (baseId !== q.id ? extraKeysMap?.get(baseId) : undefined);
+
+    if (!authEntry) {
       const err: any = new Error(
-        `Question "${q.id}" is missing from authoritative server answer keys for official_mock grading.`
+        attemptType === 'official_mock'
+          ? `Question "${q.id}" is missing from authoritative server answer keys for official_mock grading.`
+          : `Question "${q.id}" has unverified answer keys. Submit a verified convertedTestId, gradingToken, or bank question ID.`
       );
       err.statusCode = 400;
-      err.errorCode = 'UNKNOWN_OFFICIAL_QUESTION_ID';
+      err.errorCode =
+        attemptType === 'official_mock' ? 'UNKNOWN_OFFICIAL_QUESTION_ID' : 'UNVERIFIED_CUSTOM_KEYS';
       throw err;
     }
-    if (authEntry) {
-      // Security: Server-side key overrides any client-supplied answer key or explanation
-      return {
-        ...q,
-        section: authEntry.section || q.section,
-        examType: authEntry.examType || q.examType || examMode,
-        examVersion: authEntry.examVersion || q.examVersion,
-        advancedFormat: authEntry.advancedFormat || q.advancedFormat,
-        correctIndex: authEntry.correctIndex,
-        correctIndices: authEntry.correctIndices,
-        numericalAnswer: authEntry.numericalAnswer,
-        explanation: authEntry.explanation,
-      };
-    }
-    return q.examType ? q : { ...q, examType: examMode };
+
+    // Security: Server-side key overrides any client-supplied answer key or explanation
+    return {
+      ...q,
+      section: authEntry.section || q.section,
+      examType: authEntry.examType || q.examType || examMode,
+      examVersion: authEntry.examVersion || q.examVersion,
+      advancedFormat: authEntry.advancedFormat || q.advancedFormat,
+      correctIndex: authEntry.correctIndex,
+      correctIndices: authEntry.correctIndices,
+      numericalAnswer: authEntry.numericalAnswer,
+      explanation: authEntry.explanation,
+    };
   });
 
   const summary = calculateCBTMockScore(authoritativeQuestions, params.responses);
   const scaledScoreOutOf300 = Math.max(
-    0,
+    -75,
     Math.min(300, Math.round((summary.totalScore / Math.max(1, summary.maxScore)) * 300))
   );
+  const { percentile, rankBand } = estimatePercentileFromScaledScore(scaledScoreOutOf300);
 
+  const subjectBreakdown: Record<string, ServerSubjectBreakdownItem> = {};
   const questionSolutions: ServerVerifiedCbtGradeResult['questionSolutions'] = {};
   for (const q of authoritativeQuestions) {
+    const subjKey = q.subTrackLabel || q.subject;
+    if (!subjectBreakdown[subjKey]) {
+      subjectBreakdown[subjKey] = { score: 0, maxMarks: 0, correct: 0, incorrect: 0, skipped: 0 };
+    }
+    const ev = evaluateSingleQuestionMarks(q, params.responses[q.id]);
+    subjectBreakdown[subjKey].score += ev.marksAwarded;
+    subjectBreakdown[subjKey].maxMarks += ev.maxMarks;
+    if (!ev.isAttempted) subjectBreakdown[subjKey].skipped += 1;
+    else if (ev.isCorrect) subjectBreakdown[subjKey].correct += 1;
+    else subjectBreakdown[subjKey].incorrect += 1;
+
+    const labels = formatAnswerLabel(q, params.responses[q.id]);
     questionSolutions[q.id] = {
       correctIndex: q.correctIndex,
       ...(q.correctIndices ? { correctIndices: q.correctIndices } : {}),
       ...(typeof q.numericalAnswer === 'number' ? { numericalAnswer: q.numericalAnswer } : {}),
       explanation: q.explanation || '',
+      userAnswerLabel: labels.user,
+      correctAnswerLabel: labels.correct,
     };
   }
 
   return {
     summary,
     scaledScoreOutOf300,
+    estimatedPercentile: percentile,
+    estimatedRankBand: rankBand,
+    subjectBreakdown,
     verifiedAtIso: new Date().toISOString(),
     examMode,
     keyVersion: AUTHORITATIVE_KEY_VERSION,

@@ -28,6 +28,8 @@ import {
 import { sanitizeSvgMarkup } from '../../utils/svgSanitizer';
 import { apiFetchWithAuth } from '../../services/workspaceService';
 import type { CreationItem, MaterialItem } from '../HomeAndStudyViews';
+import { isAllowedRasterImageFile, RASTER_IMAGE_ACCEPT } from '../../utils/rasterUploadGuard';
+import { MathRichText } from '../MathRichText';
 
 export type CreateStudioTabId = 'Diagram Maker' | 'Visual' | 'Animated Lesson' | 'Saved Library';
 
@@ -106,8 +108,11 @@ export const CreateStudioPanel: React.FC<CreateStudioPanelProps> = ({
     if (requestedCreateTab) setCreateTab(requestedCreateTab);
   }, [requestedCreateTab]);
   const [selectedMaterialTitle, setSelectedMaterialTitle] = useState(
-    selectedMaterial?.title || 'Uploaded Material'
+    selectedMaterial?.title || ''
   );
+  useEffect(() => {
+    setSelectedMaterialTitle(selectedMaterial?.title || '');
+  }, [selectedMaterial?.title]);
   const [sourcePageLabel] = useState('Page 1');
   const [diagramPrompt, setDiagramPrompt] = useState(
     'Free-body diagram of a block on an inclined plane, show gravity mg, normal N, and friction f.'
@@ -600,7 +605,22 @@ export const CreateStudioPanel: React.FC<CreateStudioPanelProps> = ({
                           setCreateTab('Visual');
                         } else if (item.type === 'video') {
                           if (savedLesson) {
-                            setGeneratedLesson(savedLesson);
+                            const safeKeyframes = Array.isArray(savedLesson.keyframes) && savedLesson.keyframes.length > 0
+                              ? savedLesson.keyframes
+                              : [
+                                  {
+                                    timeSec: 0,
+                                    title: item.title || 'Concept Overview',
+                                    formula: '',
+                                    visualCue: item.prompt || 'Concept visual frame',
+                                    caption: item.prompt || 'Visual concept animation loaded in Create Studio.',
+                                  },
+                                ];
+                            setActiveKeyframeIdx(0);
+                            setGeneratedLesson({
+                              ...savedLesson,
+                              keyframes: safeKeyframes,
+                            });
                             setGeneratedVideoUrl(savedLesson.videoUrl || null);
                           } else if (item.assetData?.startsWith('data:video') || item.assetData?.startsWith('data:image/svg+xml')) {
                             setGeneratedVideoUrl(item.assetData);
@@ -1167,10 +1187,15 @@ export const CreateStudioPanel: React.FC<CreateStudioPanelProps> = ({
                       Upload Image
                       <input
                         type="file"
-                        accept="image/*"
+                        accept={RASTER_IMAGE_ACCEPT}
                         onChange={(e) => {
                           const f = e.target.files?.[0];
+                          e.target.value = '';
                           if (!f) return;
+                          if (!isAllowedRasterImageFile(f)) {
+                            setVisualError('Only PNG, JPG, or WEBP reference images are supported.');
+                            return;
+                          }
                           const r = new FileReader();
                           r.onloadend = () =>
                             setEditBase64(String(r.result || '').split(',')[1] || null);
@@ -1242,10 +1267,15 @@ export const CreateStudioPanel: React.FC<CreateStudioPanelProps> = ({
                     Upload Photo
                     <input
                       type="file"
-                      accept="image/*"
+                      accept={RASTER_IMAGE_ACCEPT}
                       onChange={(e) => {
                         const f = e.target.files?.[0];
+                        e.target.value = '';
                         if (!f) return;
+                        if (!isAllowedRasterImageFile(f)) {
+                          setVideoError('Only PNG, JPG, or WEBP reference photos are supported.');
+                          return;
+                        }
                         const r = new FileReader();
                         r.onloadend = () =>
                           setVideoPhotoBase64(String(r.result || '').split(',')[1] || null);
@@ -1269,10 +1299,10 @@ export const CreateStudioPanel: React.FC<CreateStudioPanelProps> = ({
                           __html: sanitizeSvgMarkup(generatedLesson.animatedSvg),
                         }}
                       />
-                      {generatedLesson.keyframes.length > 0 && (
+                      {(generatedLesson.keyframes || []).length > 0 && (
                         <div className="space-y-2">
                           <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-left">
-                            {generatedLesson.keyframes.map((kf, idx) => (
+                            {(generatedLesson.keyframes || []).map((kf, idx) => (
                               <button
                                 key={`${kf.timeSec}-${idx}`}
                                 type="button"
@@ -1290,19 +1320,24 @@ export const CreateStudioPanel: React.FC<CreateStudioPanelProps> = ({
                               </button>
                             ))}
                           </div>
-                          {generatedLesson.keyframes[activeKeyframeIdx] && (
+                          {(generatedLesson.keyframes || [])[activeKeyframeIdx] && (
                             <div className="p-3 rounded-lg bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] text-xs space-y-1">
-                              <div className="flex items-center justify-between">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
                                   {generatedLesson.keyframes[activeKeyframeIdx].title}
                                 </span>
-                                <span className="font-semibold text-[#00A86B]">
-                                  {generatedLesson.keyframes[activeKeyframeIdx].formula}
-                                </span>
+                                {generatedLesson.keyframes[activeKeyframeIdx].formula && (
+                                  <MathRichText
+                                    content={generatedLesson.keyframes[activeKeyframeIdx].formula}
+                                    inline
+                                    className="font-semibold text-[#00A86B]"
+                                  />
+                                )}
                               </div>
-                              <p className="text-[#475569] dark:text-[#94A3B8]">
-                                {generatedLesson.keyframes[activeKeyframeIdx].caption}
-                              </p>
+                              <MathRichText
+                                content={generatedLesson.keyframes[activeKeyframeIdx].caption}
+                                className="text-[#475569] dark:text-[#94A3B8]"
+                              />
                             </div>
                           )}
                         </div>
@@ -1359,12 +1394,20 @@ export const CreateStudioPanel: React.FC<CreateStudioPanelProps> = ({
             <div className="rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] divide-y divide-[#E2E8F0] dark:divide-white/[0.08] text-xs">
               <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
                 <FileText className="w-4 h-4 text-slate-400 shrink-0" />
-                <span>{selectedMaterial?.title || selectedMaterialTitle}</span>
+                <span>
+                  {selectedMaterial?.title ||
+                    selectedMaterialTitle ||
+                    `${activePreset} Interactive Simulation`}
+                </span>
               </div>
-              <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
-                <FileText className="w-4 h-4 text-slate-400 shrink-0" />
-                <span>{sourcePageLabel}</span>
-              </div>
+              {selectedMaterial && (
+                <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                  <FileText className="w-4 h-4 text-slate-400 shrink-0" />
+                  <span>
+                    {selectedMaterial.chapter} · {sourcePageLabel}
+                  </span>
+                </div>
+              )}
               <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
                 <Layers className="w-4 h-4 text-slate-400 shrink-0" />
                 <span>Preset: {activePreset}{activePreset === 'Incline' ? ` (${inclineAngleDeg}°)` : ''}</span>

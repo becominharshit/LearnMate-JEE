@@ -13,11 +13,27 @@ export class PersistenceUnavailableError extends Error {
 }
 
 function getConfiguredDatabaseId(): string | undefined {
-  const fromEnv = process.env.FIREBASE_DATABASE_ID?.trim();
+  const fromEnv =
+    process.env.FIREBASE_DATABASE_ID?.trim() || process.env.VITE_FIREBASE_DATABASE_ID?.trim();
   if (fromEnv && fromEnv !== '(default)') {
     return fromEnv;
   }
   return undefined;
+}
+
+export function isFirestoreNotFoundOrUnavailableError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof PersistenceUnavailableError) return true;
+  const anyErr = err as any;
+  const code = anyErr?.code;
+  const msg = String(anyErr?.message || '');
+  return (
+    code === 5 ||
+    code === '5' ||
+    code === 'NOT_FOUND' ||
+    code === 'PERSISTENCE_UNAVAILABLE' ||
+    /5\s+NOT_FOUND/i.test(msg)
+  );
 }
 
 export function isProductionRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -49,6 +65,9 @@ const devMemoryStore = {
 };
 
 function requireFirestoreOrDevMemory(env: NodeJS.ProcessEnv = process.env): Firestore | null {
+  if (env.NODE_ENV === 'test') {
+    return null;
+  }
   const db = getAdminFirestore();
   if (db) return db;
   if (isProductionRuntime(env)) {
@@ -129,12 +148,17 @@ export async function adminDeleteCollectionTree(uid: string): Promise<number> {
       `storage_assets/${uid}/`,
       `billing_entitlements/${uid}`,
       `billing_invoices/${uid}/`,
+      `issue_reports/${uid}/`,
     ];
     for (const key of Array.from(devMemoryStore.docs.keys())) {
+      const val = devMemoryStore.docs.get(key);
       if (
         key === `users/${uid}` ||
+        key === `commercial_waitlist/${uid}` ||
         prefixes.some((p) => key.startsWith(p)) ||
-        key.includes(`_${uid}`)
+        key.includes(`_${uid}`) ||
+        val?.uid === uid ||
+        val?.userId === uid
       ) {
         devMemoryStore.docs.delete(key);
         deleted += 1;
@@ -152,6 +176,7 @@ export async function adminDeleteCollectionTree(uid: string): Promise<number> {
     'flashcards',
     'studyJobs',
     'cbtDrafts',
+    'convertedTests',
     'entitlements',
     'billingEvents',
   ];
@@ -182,6 +207,31 @@ export async function adminDeleteCollectionTree(uid: string): Promise<number> {
     await inv.ref.delete();
     deleted += 1;
   }
+
+  const issueSnap = await db.collection(`issue_reports/${uid}/items`).get();
+  for (const rep of issueSnap.docs) {
+    await rep.ref.delete();
+    deleted += 1;
+  }
+
+  const topIssueSnap = await db.collection('issueReports').where('userId', '==', uid).get();
+  for (const rep of topIssueSnap.docs) {
+    await rep.ref.delete();
+    deleted += 1;
+  }
+
+  const quotaSnap = await db.collection('daily_usage_quotas').where('uid', '==', uid).get();
+  for (const q of quotaSnap.docs) {
+    await q.ref.delete();
+    deleted += 1;
+  }
+
+  const waitlistSnap = await db.collection('commercial_waitlist').where('uid', '==', uid).get();
+  for (const w of waitlistSnap.docs) {
+    await w.ref.delete();
+    deleted += 1;
+  }
+  await db.doc(`commercial_waitlist/${uid}`).delete().catch(() => {});
 
   await db.doc(`billing_entitlements/${uid}`).delete().catch(() => {});
   await db.doc(`users/${uid}`).delete().catch(() => {});

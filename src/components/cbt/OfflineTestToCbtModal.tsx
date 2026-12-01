@@ -29,6 +29,11 @@ import {
   extractPdfPagesForCbtConversion,
 } from '../../services/workspaceService';
 import { MathRichText } from '../MathRichText';
+import {
+  isAllowedRasterImageFile,
+  PDF_AND_RASTER_ACCEPT,
+  RASTER_IMAGE_ACCEPT,
+} from '../../utils/rasterUploadGuard';
 
 export interface OfflineTestToCbtModalProps {
   isOpen: boolean;
@@ -221,8 +226,8 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
     try {
       const additions: CapturedPageItem[] = [];
       for (const file of Array.from(files)) {
-        if (!file.type.startsWith('image/')) continue;
-        const compressed = await compressImageFileForPaper(file, 2000);
+        if (!isAllowedRasterImageFile(file)) continue;
+        const compressed = await compressImageFileForPaper(file, 1280);
         additions.push({
           id: `page-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           fileName: file.name,
@@ -286,9 +291,11 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
           .filter((p) => p.isScanned && p.imageBase64)
           .map((p) => ({ imageBase64: p.imageBase64!, mimeType: p.mimeType }));
         setAnswerKeyImages(scannedImgs);
-      } else if (file.type.startsWith('image/')) {
-        const compressed = await compressImageFileForPaper(file, 1800);
+      } else if (isAllowedRasterImageFile(file)) {
+        const compressed = await compressImageFileForPaper(file, 1400);
         setAnswerKeyImages([{ imageBase64: compressed.base64, mimeType: compressed.mimeType }]);
+      } else {
+        setErrorMsg('Answer key must be a PDF, PNG, JPG, or WEBP file.');
       }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Unable to parse attached answer key file.');
@@ -357,14 +364,15 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
       }
 
       const totalPages = preparedPages.length;
-      const batchSize = 3;
+      const batchSize = 1;
       const allQuestions: CBTQuestion[] = [];
+      const gradingTokens: string[] = [];
 
       for (let i = 0; i < totalPages; i += batchSize) {
         controller.signal.throwIfAborted();
         const batch = preparedPages.slice(i, i + batchSize);
         const currentEndPage = Math.min(totalPages, i + batch.length);
-        setProgressLabel(`Processing page ${currentEndPage} of ${totalPages}...`);
+        setProgressLabel(`Converting page ${currentEndPage} of ${totalPages}...`);
         setProgressPct(Math.round(30 + (i / totalPages) * 65));
 
         const res = await convertOfflinePaperBatchApi(
@@ -384,7 +392,13 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
               'Sign in with Google or Email (exit Demo Guest mode) to run Gemini AI paper conversion.'
             );
           }
-          throw new Error(res.error.message || `Batch conversion failed at page ${currentEndPage}.`);
+          throw new Error(
+            `${res.error.message || `Batch conversion failed at page ${currentEndPage}.`} Click Retry below to run again.`
+          );
+        }
+
+        if (res.data.gradingToken) {
+          gradingTokens.push(res.data.gradingToken);
         }
 
         const batchQuestions = (res.data.questions || []).map((q) => {
@@ -409,10 +423,10 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
         );
       }
 
-      // Normalize strictly sequential numbers across merged batches
+      // Preserve server-issued IDs so server HMAC gradingToken validates on /api/cbt/grade
       const renumberedQuestions: CBTQuestion[] = allQuestions.map((q, idx) => ({
         ...q,
-        id: `conv-${Date.now().toString(36)}-q${idx + 1}`,
+        id: q.id || `conv-${Date.now().toString(36)}-q${idx + 1}`,
         number: idx + 1,
       }));
 
@@ -429,6 +443,7 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
         sourceMode: inputMode,
         pageCount: totalPages,
         hasAttachedAnswerKey: Boolean(answerKeyText.trim() || answerKeyImages.length > 0),
+        gradingToken: gradingTokens.join(',') || undefined,
         createdAtIso: nowIso,
         updatedAtIso: nowIso,
       };
@@ -662,7 +677,7 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
                   <input
                     ref={cameraInputRef}
                     type="file"
-                    accept="image/*"
+                    accept={RASTER_IMAGE_ACCEPT}
                     capture="environment"
                     onChange={(e) => {
                       void handleAddPhotoFiles(e.target.files);
@@ -673,7 +688,7 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
                   <input
                     ref={galleryInputRef}
                     type="file"
-                    accept="image/*"
+                    accept={RASTER_IMAGE_ACCEPT}
                     multiple
                     onChange={(e) => {
                       void handleAddPhotoFiles(e.target.files);
@@ -895,7 +910,7 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
                         <input
                           ref={keyFileInputRef}
                           type="file"
-                          accept="application/pdf,.pdf,image/*"
+                          accept={PDF_AND_RASTER_ACCEPT}
                           onChange={handleSelectAnswerKeyFile}
                           className="hidden"
                         />
@@ -943,9 +958,20 @@ export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
           )}
 
           {errorMsg && (
-            <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs font-medium text-rose-700 dark:text-rose-300 flex items-start gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{errorMsg}</span>
+            <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs font-medium text-rose-700 dark:text-rose-300 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{errorMsg}</span>
+              </div>
+              {canConvert && (
+                <button
+                  type="button"
+                  onClick={() => void handleRunConversion()}
+                  className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                >
+                  Retry Conversion
+                </button>
+              )}
             </div>
           )}
         </div>
