@@ -69,6 +69,25 @@ test('synthesizeAnimatedLessonSvg strips raw LaTeX backslashes and produces sani
   assert.equal(/\\cos|\\le|\\mu|\\frac/.test(svg), false);
   assert.match(svg, /mgcosθ|cosθ|≤/);
   assert.equal(/<script/i.test(svg), false);
+
+  const wrappedSvg = synthesizeAnimatedLessonSvg({
+    lessonTitle: 'Parallel Axis Theorem',
+    durationSec: 12,
+    summary: 'Visual derivation relating moment of inertia.',
+    keyframes: [
+      {
+        timeSec: 0,
+        title: 'Introduction to Body Axes',
+        formula: 'I_axis = I_cm + Md^2',
+        visualCue: 'Two parallel dashed axes emerge cleanly',
+        caption: 'Setup parallel axis.',
+      },
+    ],
+  });
+  assert.equal(wrappedSvg.includes('Introduction to Bod<'), false);
+  assert.equal(wrappedSvg.includes('Two parallel dashed a<'), false);
+  assert.ok(wrappedSvg.includes('Introduction to Body'));
+  assert.ok(wrappedSvg.includes('Two parallel dashed'));
 });
 
 test('Socratic Hint 1 anti-spoiler and Live Voice persona configs enforce strict separation', () => {

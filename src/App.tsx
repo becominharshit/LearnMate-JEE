@@ -143,7 +143,7 @@ export function App() {
         selectedMaterial={s.selectedMaterial}
         onSelectMaterial={s.setSelectedMaterial}
         onOpenAddMaterial={() => {
-          s.setAddMaterialInitialTab('youtube');
+          s.setAddMaterialInitialTab('pdf');
           s.setAddMaterialOpen(true);
         }}
         searchModalOpen={s.searchModalOpen}

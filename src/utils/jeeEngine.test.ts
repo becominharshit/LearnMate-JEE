@@ -9,6 +9,7 @@ import {
   formatSM2IntervalShort,
   generateChapterShardZ,
   computeFactorial,
+  formatFactorialDisplay,
   computeCombination,
   canonicalizeNtaChapter,
   CBTQuestion,
@@ -647,13 +648,37 @@ test('Regression: Group-15 hydride order, BigInt 20!, Electrostatics ShardZ hook
   assert.match(hydrideQ!.explanation, /PH\}_3\s*<\s*\\text\{AsH\}_3\s*<\s*\\text\{NH\}_3\s*<\s*\\text\{SbH\}_3\s*<\s*\\text\{BiH\}_3/);
   assert.equal(hydrideQ!.options[hydrideQ!.correctIndex].includes('BiH'), true);
 
-  // 2. Exact combinatorics precision (18! exact safe integer + BigInt nCr)
+  // 2. Exact combinatorics precision (18! exact safe integer + 25! BigInt display + BigInt nCr)
   assert.equal(computeFactorial(18), 6402373705728000);
+  assert.equal(formatFactorialDisplay(25), '15511210043330985984000000');
   assert.equal(computeCombination(20, 10), 184756);
 
-  // 3. Chapter-specific ShardZ formula hook for Electrostatics (not generic mechanics)
+  // 3. Chapter-specific ShardZ formula hook & authentic Q1 for Electrostatics (not mechanics momentum)
   const electroShards = generateChapterShardZ('Electrostatics', 'Physics');
   assert.ok(/varepsilon|vec\{E\}|Phi_E/i.test(electroShards[0].formulaHook));
+  assert.equal(
+    electroShards[0].masteryQuestions[0].prompt.includes('zero net external force'),
+    false
+  );
+  assert.ok(/Gauss|Gaussian|flux/i.test(electroShards[0].masteryQuestions[0].prompt));
+
+  // 4. Clean single-choice Option label when option text is blank (never "D: ")
+  const blankOptEval = evaluateSingleQuestionMarks(
+    {
+      id: 'q-blank-opt',
+      number: 1,
+      subject: 'Physics',
+      section: 'Section A',
+      chapter: 'Electrostatics',
+      stem: 'Sample',
+      options: [],
+      correctIndex: 2,
+      explanation: '',
+    },
+    { status: 'answered', selectedOption: 3, timeSpentSec: 5 }
+  );
+  assert.equal(blankOptEval.userAnswerLabel, 'Option D');
+  assert.equal(blankOptEval.correctAnswerLabel, 'Option C');
 
   // 4. Math-safe truncation never leaves unmatched $ or ** markers
   const raw = 'According to **Gauss Law**, the electric flux through a surface is $\\Phi_E = \\frac{q_{\\text{enc}}}{\\varepsilon_0}$ where $q_{\\text{enc}}$ is enclosed charge.';

@@ -1043,9 +1043,22 @@ export function useLearnMateAppState() {
           return;
         }
 
+        // Hydrate known Firebase Auth identity immediately so UI never flashes "JEE Aspirant" while Firestore resolves
+        setStudentProfile((prev) => ({
+          ...prev,
+          ...localParsed,
+          displayName:
+            localParsed.displayName ||
+            user.displayName ||
+            user.email?.split('@')[0] ||
+            prev.displayName ||
+            'JEE Aspirant',
+          email: user.email || prev.email || '',
+        }));
+
         const userRef = doc(db, 'users', user.uid);
         try {
-          const snap = await withTimeout(getDoc(userRef), 6000);
+          const snap = await withTimeout(getDoc(userRef), 3500);
           if (!snap.exists()) {
             const defaultName = (
               localParsed.displayName ||
@@ -1270,9 +1283,11 @@ export function useLearnMateAppState() {
     };
   }, [workspaceUid]);
 
-  const handleSaveStudentProfile = async (updated: StudentProfileData) => {
+  const handleSaveStudentProfile = async (
+    updated: StudentProfileData
+  ): Promise<{ cloudSynced: boolean; reason?: 'unverified' | 'offline' }> => {
     setStudentProfile(updated);
-    if (!currentUser) return;
+    if (!currentUser) return { cloudSynced: false, reason: 'offline' };
     try {
       localStorage.setItem(`learnmate_profile_${currentUser.uid}`, JSON.stringify(updated));
     } catch {
@@ -1284,7 +1299,7 @@ export function useLearnMateAppState() {
       try {
         let existingData: Record<string, any> = {};
         try {
-          const snap = await withTimeout(getDoc(userRef), 6000);
+          const snap = await withTimeout(getDoc(userRef), 3500);
           existingData = snap.exists() ? snap.data() : {};
         } catch {
           existingData = {};
@@ -1337,18 +1352,21 @@ export function useLearnMateAppState() {
             },
             { merge: true }
           ),
-          6000
+          3500
         );
+        showToast('Student profile & JEE target preferences saved!');
+        return { cloudSynced: true };
       } catch (err: any) {
         if (err?.code === 'permission-denied') {
           showToast('Saved locally. Verify email to enable cloud profile updates.');
-          return;
+          return { cloudSynced: false, reason: 'unverified' };
         }
         showToast('Saved on this device. Cloud profile sync is currently unavailable.');
-        return;
+        return { cloudSynced: false, reason: 'offline' };
       }
     }
     showToast('Student profile & JEE target preferences saved!');
+    return { cloudSynced: false, reason: 'offline' };
   };
 
   const handleExportAccountData = () => {

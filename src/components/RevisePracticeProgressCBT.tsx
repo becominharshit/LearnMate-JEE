@@ -1395,6 +1395,7 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                             <>
                               <button
                                 type="button"
+                                aria-label={`Edit sticky note ${note.title}`}
                                 onClick={() => {
                                   setEditingStickyId(note.id);
                                   setEditStickyTitle(note.title);
@@ -1748,6 +1749,7 @@ export const ReviseWorkspaceView: React.FC<ReviseViewProps> = ({
                               </span>
                               <button
                                 type="button"
+                                aria-label={`Copy ${fc.title} formula`}
                                 onClick={() => {
                                   navigator.clipboard?.writeText(fc.formula);
                                   showToast(`Copied "${fc.title}" formula to clipboard!`);

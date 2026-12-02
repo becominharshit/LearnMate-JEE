@@ -9,6 +9,7 @@ type Token =
   | { type: 'number'; value: number }
   | { type: 'ident'; name: string }
   | { type: 'op'; op: '+' | '-' | '*' | '/' | '^' | '%' }
+  | { type: 'bang' }
   | { type: 'lparen' }
   | { type: 'rparen' }
   | { type: 'comma' };
@@ -17,6 +18,7 @@ export type AstNode =
   | { kind: 'number'; value: number }
   | { kind: 'var'; name: string }
   | { kind: 'unary'; op: '+' | '-'; arg: AstNode }
+  | { kind: 'postfix'; op: '!'; arg: AstNode }
   | { kind: 'binary'; op: '+' | '-' | '*' | '/' | '^' | '%'; left: AstNode; right: AstNode }
   | { kind: 'call'; name: string; args: AstNode[] };
 
@@ -54,6 +56,9 @@ const ALLOWED_FUNCTIONS = new Set([
   'min',
   'max',
   'pow',
+  'ncr',
+  'npr',
+  'fact',
 ]);
 
 const FORBIDDEN_IDENTIFIERS = new Set([
@@ -87,6 +92,9 @@ function normalizeRawExpression(raw: string): string {
 
   // Strip optional y = or f(x) = assignment prefix
   cleaned = cleaned.replace(/^(?:y|f\s*\(\s*x\s*\))\s*=\s*/i, '').trim();
+  // Support JEE inline combinatorics like "180 C 2" or "180P2" without affecting lowercase graph variables (e.g. c)
+  cleaned = cleaned.replace(/\b(\d+)\s*C\s*(\d+)\b/g, 'ncr($1, $2)');
+  cleaned = cleaned.replace(/\b(\d+)\s*P\s*(\d+)\b/g, 'npr($1, $2)');
   return cleaned;
 }
 
@@ -176,6 +184,12 @@ export function tokenizeMathExpression(raw: string): { tokens: Token[]; error?: 
       continue;
     }
 
+    if (ch === '!') {
+      rawTokens.push({ type: 'bang' });
+      i += 1;
+      continue;
+    }
+
     if (ch === '(') {
       rawTokens.push({ type: 'lparen' });
       i += 1;
@@ -205,6 +219,7 @@ export function tokenizeMathExpression(raw: string): { tokens: Token[]; error?: 
       const prevIsValue =
         prev.type === 'number' ||
         prev.type === 'rparen' ||
+        prev.type === 'bang' ||
         (prev.type === 'ident' && !ALLOWED_FUNCTIONS.has(prev.name));
       const currStartsValue =
         curr.type === 'number' || curr.type === 'lparen' || curr.type === 'ident';
@@ -274,7 +289,7 @@ export function parseMathAst(raw: string): { ast?: AstNode; error?: string } {
   }
 
   function parsePower(): AstNode {
-    const base = parsePrimary();
+    const base = parsePostfix();
     const tok = peek();
     if (tok && tok.type === 'op' && tok.op === '^') {
       consume();
@@ -283,6 +298,15 @@ export function parseMathAst(raw: string): { ast?: AstNode; error?: string } {
       return { kind: 'binary', op: '^', left: base, right: exponent };
     }
     return base;
+  }
+
+  function parsePostfix(): AstNode {
+    let node = parsePrimary();
+    while (peek()?.type === 'bang') {
+      consume();
+      node = { kind: 'postfix', op: '!', arg: node };
+    }
+    return node;
   }
 
   function parsePrimary(): AstNode {
@@ -387,6 +411,18 @@ function evalAstNode(
       const v = evalAstNode(node.arg, vars, angleMode);
       return node.op === '-' ? -v : v;
     }
+    case 'postfix': {
+      const v = evalAstNode(node.arg, vars, angleMode);
+      if (!Number.isInteger(v) || v < 0) {
+        throw new Error('Factorial requires a non-negative integer.');
+      }
+      if (v > 170) {
+        throw new Error('Factorial input exceeds 170! IEEE-754 range.');
+      }
+      let prod = 1;
+      for (let i = 2; i <= v; i += 1) prod *= i;
+      return prod;
+    }
     case 'binary': {
       const l = evalAstNode(node.left, vars, angleMode);
       const r = evalAstNode(node.right, vars, angleMode);
@@ -486,6 +522,44 @@ function evalAstNode(
           return Math.max(...evaluatedArgs);
         case 'pow':
           return evaluatedArgs.length >= 2 ? Math.pow(arg0, evaluatedArgs[1]) : NaN;
+        case 'fact': {
+          if (!Number.isInteger(arg0) || arg0 < 0) {
+            throw new Error('Factorial requires a non-negative integer.');
+          }
+          if (arg0 > 170) {
+            throw new Error('Factorial input exceeds 170! IEEE-754 range.');
+          }
+          let prod = 1;
+          for (let i = 2; i <= arg0; i += 1) prod *= i;
+          return prod;
+        }
+        case 'ncr': {
+          const r = evaluatedArgs[1];
+          if (!Number.isInteger(arg0) || !Number.isInteger(r) || arg0 < 0 || r < 0 || arg0 > 1000) {
+            throw new Error('nCr requires integers 0 <= r <= n <= 1000.');
+          }
+          if (r > arg0) return 0;
+          const k = Math.min(r, arg0 - r);
+          let num = 1n;
+          let den = 1n;
+          for (let i = 0; i < k; i += 1) {
+            num *= BigInt(arg0 - i);
+            den *= BigInt(i + 1);
+          }
+          return Number(num / den);
+        }
+        case 'npr': {
+          const r = evaluatedArgs[1];
+          if (!Number.isInteger(arg0) || !Number.isInteger(r) || arg0 < 0 || r < 0 || arg0 > 1000) {
+            throw new Error('nPr requires integers 0 <= r <= n <= 1000.');
+          }
+          if (r > arg0) return 0;
+          let prod = 1n;
+          for (let i = 0; i < r; i += 1) {
+            prod *= BigInt(arg0 - i);
+          }
+          return Number(prod);
+        }
         default:
           throw new Error(`Unsupported function "${node.name}".`);
       }

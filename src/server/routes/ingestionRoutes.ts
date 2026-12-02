@@ -1,5 +1,6 @@
 import { Router, Response } from 'express';
-import { AuthenticatedRequest } from '../middleware/authAndSecurity';
+import { AuthenticatedRequest, logStructuredEvent } from '../middleware/authAndSecurity';
+import { isFirestoreNotFoundOrUnavailableError } from '../persistence/firestoreAdminStore';
 import { createRouteRateLimiter } from '../middleware/rateLimiterAndQuotas';
 import {
   cancelUserIngestionJobPersistent,
@@ -174,6 +175,31 @@ ingestionRouter.post('/document', async (req: AuthenticatedRequest, res: Respons
   try {
     await persistIngestionRecordAndJob({ uid, record, job });
   } catch (err: any) {
+    if (isFirestoreNotFoundOrUnavailableError(err)) {
+      logStructuredEvent('warn', 'ingest_document_persistence_degraded', {
+        uid: uid.slice(0, 6),
+        materialId: record.materialId,
+        reason: err?.message || 'Firestore unavailable',
+      });
+      res.json({
+        status: 'INDEXED',
+        deduplicated,
+        job,
+        persistenceDegraded: true,
+        material: {
+          materialId: record.materialId,
+          title: record.title,
+          subject: record.subject,
+          chapter: record.chapter,
+          pageCount: record.pageCount,
+          chunksIndexed: record.chunks.length,
+          extractionQuality: record.extractionQuality,
+          contentHash: record.contentHash,
+        },
+        chunksPreview: record.chunks.slice(0, 10),
+      });
+      return;
+    }
     res.status(err?.statusCode || 503).json({
       errorCode: err?.errorCode || 'PERSISTENCE_UNAVAILABLE',
       message: err?.message || 'Unable to persist indexed material chunks.',
@@ -257,7 +283,7 @@ ingestionRouter.post('/youtube', async (req: AuthenticatedRequest, res: Response
 
   const fetchOembedMetadata = async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
+    const timer = setTimeout(() => controller.abort(), 4500);
     try {
       const oembedResp = await fetch(
         `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
@@ -282,7 +308,7 @@ ingestionRouter.post('/youtube', async (req: AuthenticatedRequest, res: Response
   };
 
   // If URL-only without pasted transcript, run oEmbed + YouTube timedtext captionTracks concurrently,
-  // then fall back to Gemini multimodal video transcription via FileURI.
+  // then try a fast Gemini FileURI pass with tight bounds so proxy requests never stall.
   if (cleanTranscript) {
     await fetchOembedMetadata();
   }
@@ -292,7 +318,7 @@ ingestionRouter.post('/youtube', async (req: AuthenticatedRequest, res: Response
       Promise.race([
         fetchAuthorizedYouTubeCaptions(videoId),
         new Promise<typeof parsedSegments>((resolve) =>
-          setTimeout(() => resolve([]), 8000)
+          setTimeout(() => resolve([]), 4500)
         ),
       ]),
     ]);
@@ -311,7 +337,7 @@ ingestionRouter.post('/youtube', async (req: AuthenticatedRequest, res: Response
         let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
         const { result } = await Promise.race([
           generateWithModelFallback(
-            buildThinkingFallbackChain(models.thinking),
+            [models.fast],
             async (model) =>
               ai.models.generateContent({
                 model,
@@ -328,8 +354,8 @@ ingestionRouter.post('/youtube', async (req: AuthenticatedRequest, res: Response
           ),
           new Promise<never>((_resolve, reject) => {
             timeoutHandle = setTimeout(
-              () => reject(new Error('YOUTUBE_GEMINI_TIMEOUT: Video transcription exceeded 12s limit.')),
-              12000
+              () => reject(new Error('YOUTUBE_GEMINI_TIMEOUT: Video transcription exceeded 5s limit.')),
+              5000
             );
           }),
         ]).finally(() => {
@@ -357,10 +383,10 @@ ingestionRouter.post('/youtube', async (req: AuthenticatedRequest, res: Response
           }
         }
       } catch (aiErr: any) {
-        console.warn(
-          `[YouTubeIngest] Gemini multimodal transcription failed for videoId=${videoId}:`,
-          aiErr?.message || aiErr
-        );
+        logStructuredEvent('warn', 'youtube_gemini_multimodal_fallback_failed', {
+          videoId,
+          message: aiErr?.message || String(aiErr),
+        });
       }
     }
   }
@@ -415,6 +441,43 @@ ingestionRouter.post('/youtube', async (req: AuthenticatedRequest, res: Response
   try {
     await persistIngestionRecordAndJob({ uid, record, job });
   } catch (err: any) {
+    if (isFirestoreNotFoundOrUnavailableError(err)) {
+      logStructuredEvent('warn', 'ingest_youtube_persistence_degraded', {
+        uid: uid.slice(0, 6),
+        videoId,
+        reason: err?.message || 'Firestore unavailable',
+      });
+      res.json({
+        status: 'VERIFIED_FROM_TRANSCRIPT',
+        provenance: 'source_extracted',
+        extractedVia,
+        persistenceDegraded: true,
+        videoId,
+        canonicalUrl,
+        oembedVerified,
+        deduplicated,
+        job,
+        metadata: {
+          title: record.title,
+          authorName: authorName || null,
+          thumbnailUrl,
+        },
+        segmentsCount: parsedSegments.length,
+        segments: parsedSegments.slice(0, 100),
+        transcriptText: formattedTranscript,
+        material: {
+          materialId: record.materialId,
+          title: record.title,
+          subject: record.subject,
+          chapter: record.chapter,
+          pageCount: record.pageCount,
+          chunksIndexed: record.chunks.length,
+          extractionQuality: record.extractionQuality,
+          rawText: formattedTranscript,
+        },
+      });
+      return;
+    }
     res.status(err?.statusCode || 503).json({
       errorCode: err?.errorCode || 'PERSISTENCE_UNAVAILABLE',
       message: err?.message || 'Unable to persist YouTube study material.',

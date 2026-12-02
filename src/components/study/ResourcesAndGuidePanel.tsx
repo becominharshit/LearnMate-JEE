@@ -309,15 +309,15 @@ export const ResourcesAndGuidePanel: React.FC<ResourcesAndGuidePanelProps> = ({
                     ))}
                   </div>
                 ) : (
-                  <div className="flex items-center justify-between pt-2 border-t border-[#E2E8F0] dark:border-white/[0.08]">
-                    <span className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8]">
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E2E8F0] dark:border-white/[0.08]">
+                    <span className="text-[11px] font-medium text-[#475569] dark:text-[#94A3B8] min-w-0 truncate">
                       {portal.domain}
                     </span>
                     <a
                       href={portal.url}
                       target="_blank"
                       rel="noreferrer"
-                      className="px-3 py-1.5 rounded-lg btn-brand text-xs font-semibold inline-flex items-center gap-1.5 transition-colors duration-150"
+                      className="shrink-0 px-3 py-1.5 rounded-lg btn-brand text-xs font-semibold inline-flex items-center gap-1.5 transition-colors duration-150"
                     >
                       <span>Open</span>
                       <ExternalLink className="w-3 h-3" />
@@ -436,17 +436,17 @@ export const ResourcesAndGuidePanel: React.FC<ResourcesAndGuidePanelProps> = ({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
               {activeSheets.map((sheet) => (
                 <div
                   key={sheet.title}
-                  className="rounded-xl bg-[#F8FAFF] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] p-3.5 flex flex-col justify-between space-y-3"
+                  className="rounded-xl bg-[#F8FAFF] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] p-3.5 flex flex-col justify-between space-y-3 min-w-0"
                 >
-                  <div className="space-y-2">
+                  <div className="space-y-2 min-w-0">
                     <h3 className="font-semibold text-xs text-[#0F172A] dark:text-[#F8FAFC]">
                       {sheet.title}
                     </h3>
-                    <div className="space-y-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                    <div className="space-y-1.5 text-[11px] text-[#475569] dark:text-[#94A3B8] overflow-x-auto">
                       {sheet.formulas.map((f, i) => (
                         <div key={i}>
                           <MathRichText content={f} />

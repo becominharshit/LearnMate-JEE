@@ -816,12 +816,56 @@ export function buildAnimatedLessonPromptRequest(params: {
   };
 }
 
+function wrapSvgTextLines(text: string, maxCharsPerLine: number, maxLines: number): string[] {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let current = '';
+
+  const pushWord = (word: string) => {
+    if (!current) {
+      if (word.length <= maxCharsPerLine) {
+        current = word;
+      } else {
+        current = word.slice(0, Math.max(1, maxCharsPerLine - 1)) + '…';
+      }
+      return;
+    }
+    if (current.length + 1 + word.length <= maxCharsPerLine) {
+      current = `${current} ${word}`;
+    } else {
+      lines.push(current);
+      current = word.length <= maxCharsPerLine
+        ? word
+        : word.slice(0, Math.max(1, maxCharsPerLine - 1)) + '…';
+    }
+  };
+
+  for (let i = 0; i < words.length; i += 1) {
+    if (lines.length >= maxLines) break;
+    pushWord(words[i]);
+    if (lines.length === maxLines) break;
+  }
+  if (current && lines.length < maxLines) {
+    lines.push(current);
+  } else if (lines.length === maxLines && words.join(' ').length > lines.join(' ').length) {
+    const last = lines[maxLines - 1];
+    if (!last.endsWith('…')) {
+      lines[maxLines - 1] =
+        last.length >= maxCharsPerLine ? `${last.slice(0, maxCharsPerLine - 1)}…` : `${last}…`;
+    }
+  }
+  return lines.slice(0, maxLines);
+}
+
 export function synthesizeAnimatedLessonSvg(plan: AnimatedConceptLessonPlan): string {
   const safeTitle = escapeXmlText(
-    normalizeSvgMathLabels(plan.lessonTitle || 'JEE Animated Concept Lesson').slice(0, 68)
+    wrapSvgTextLines(normalizeSvgMathLabels(plan.lessonTitle || 'JEE Animated Concept Lesson'), 64, 1)[0] ||
+      'JEE Animated Concept Lesson'
   );
   const safeSummary = escapeXmlText(
-    normalizeSvgMathLabels(plan.summary || 'Step-by-step animated visual derivation').slice(0, 120)
+    wrapSvgTextLines(normalizeSvgMathLabels(plan.summary || 'Step-by-step animated visual derivation'), 105, 1)[0] ||
+      'Step-by-step animated visual derivation'
   );
   const frames = (Array.isArray(plan.keyframes) && plan.keyframes.length > 0
     ? plan.keyframes
@@ -859,70 +903,75 @@ export function synthesizeAnimatedLessonSvg(plan: AnimatedConceptLessonPlan): st
 
   const stageCards = frames
     .map((kf, idx) => {
-      const x = 32 + idx * 158;
+      const x = 28 + idx * 178;
       const delaySec = idx * 2.4;
-      const cleanTitle = normalizeSvgMathLabels(String(kf.title || '')).slice(0, 19);
-      const cleanFormula = normalizeSvgMathLabels(String(kf.formula || '')).slice(0, 20);
-      const rawCue = normalizeSvgMathLabels(String(kf.visualCue || ''));
-      const cueLine1 = rawCue.slice(0, 21);
-      const cueLine2 = rawCue.length > 21 ? rawCue.slice(21, 41) : '';
+      const titleLines = wrapSvgTextLines(normalizeSvgMathLabels(String(kf.title || '')), 21, 2);
+      const formulaLine =
+        wrapSvgTextLines(normalizeSvgMathLabels(String(kf.formula || '')), 22, 1)[0] || '';
+      const cueLines = wrapSvgTextLines(normalizeSvgMathLabels(String(kf.visualCue || '')), 24, 2);
+      const formulaY = titleLines.length > 1 ? 66 : 54;
+      const cueY = titleLines.length > 1 ? 85 : 74;
       return `
         <g transform="translate(${x}, 276)" clip-path="url(#stage-card-clip)">
-          <rect x="0" y="0" width="144" height="104" rx="10" fill="#111827" stroke="#334155" stroke-width="1.5">
+          <rect x="0" y="0" width="168" height="124" rx="10" fill="#111827" stroke="#334155" stroke-width="1.5">
             <animate attributeName="stroke" values="#334155;#2563EB;#00A86B;#334155" keyTimes="0;0.25;0.65;1" dur="9.6s" begin="${delaySec}s" repeatCount="indefinite" />
           </rect>
-          <text x="10" y="19" font-size="11" font-weight="700" fill="#60A5FA">t = ${Math.round(Number(kf.timeSec) || idx * 4)}s</text>
-          <text x="10" y="37" font-size="11" font-weight="700" fill="#F8FAFC">${escapeXmlText(cleanTitle)}</text>
-          <text x="10" y="57" font-size="11" font-weight="600" fill="#34D399">${escapeXmlText(cleanFormula)}</text>
-          <text x="10" y="76" font-size="10" fill="#94A3B8">
-            <tspan x="10" dy="0">${escapeXmlText(cueLine1)}</tspan>${
-              cueLine2 ? `<tspan x="10" dy="13">${escapeXmlText(cueLine2)}</tspan>` : ''
-            }
+          <text x="10" y="18" font-size="11" font-weight="700" fill="#60A5FA">t = ${Math.round(Number(kf.timeSec) || idx * 4)}s</text>
+          <text x="10" y="34" font-size="11" font-weight="700" fill="#F8FAFC">
+            ${titleLines
+              .map((line, li) => `<tspan x="10" dy="${li === 0 ? 0 : 13}">${escapeXmlText(line)}</tspan>`)
+              .join('')}
+          </text>
+          <text x="10" y="${formulaY}" font-size="11" font-weight="600" fill="#34D399">${escapeXmlText(formulaLine)}</text>
+          <text x="10" y="${cueY}" font-size="10" fill="#94A3B8">
+            ${cueLines
+              .map((line, li) => `<tspan x="10" dy="${li === 0 ? 0 : 13}">${escapeXmlText(line)}</tspan>`)
+              .join('')}
           </text>
         </g>`;
     })
     .join('');
 
-  const rawSvg = `<svg viewBox="0 0 680 420" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg" font-family="Inter, sans-serif">
+  const rawSvg = `<svg viewBox="0 0 760 440" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg" font-family="Inter, sans-serif">
     <defs>
       <clipPath id="stage-card-clip">
-        <rect x="0" y="0" width="144" height="104" rx="10" />
+        <rect x="0" y="0" width="168" height="124" rx="10" />
       </clipPath>
-      <linearGradient id="anim-bg" x1="0" y1="0" x2="680" y2="420" gradientUnits="userSpaceOnUse">
+      <linearGradient id="anim-bg" x1="0" y1="0" x2="760" y2="440" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#070B14" />
         <stop offset="100%" stop-color="#0F172A" />
       </linearGradient>
-      <linearGradient id="anim-flow" x1="60" y1="0" x2="620" y2="0" gradientUnits="userSpaceOnUse">
+      <linearGradient id="anim-flow" x1="60" y1="0" x2="700" y2="0" gradientUnits="userSpaceOnUse">
         <stop offset="0%" stop-color="#2563EB" />
         <stop offset="50%" stop-color="#7C3AED" />
         <stop offset="100%" stop-color="#00A86B" />
       </linearGradient>
     </defs>
-    <rect width="680" height="420" rx="14" fill="url(#anim-bg)" />
-    <text x="32" y="38" font-size="17" font-weight="700" fill="#F8FAFC">${safeTitle}</text>
-    <text x="32" y="59" font-size="12" fill="#94A3B8">${safeSummary}</text>
+    <rect width="760" height="440" rx="14" fill="url(#anim-bg)" />
+    <text x="28" y="38" font-size="17" font-weight="700" fill="#F8FAFC">${safeTitle}</text>
+    <text x="28" y="59" font-size="12" fill="#94A3B8">${safeSummary}</text>
 
     <!-- Interactive Physics / Concept Motion Stage -->
-    <rect x="32" y="76" width="616" height="178" rx="12" fill="#111827" stroke="rgba(255,255,255,0.10)" stroke-width="1.5" />
-    <line x1="64" y1="210" x2="616" y2="210" stroke="#334155" stroke-width="2" stroke-dasharray="6 5" />
-    <path d="M 76 196 Q 210 92, 340 156 T 604 128" fill="none" stroke="url(#anim-flow)" stroke-width="4" stroke-linecap="round">
-      <animate attributeName="stroke-dasharray" values="0,800;800,0" dur="4.8s" repeatCount="indefinite" />
+    <rect x="28" y="76" width="704" height="178" rx="12" fill="#111827" stroke="rgba(255,255,255,0.10)" stroke-width="1.5" />
+    <line x1="64" y1="210" x2="696" y2="210" stroke="#334155" stroke-width="2" stroke-dasharray="6 5" />
+    <path d="M 76 196 Q 230 92, 380 156 T 684 128" fill="none" stroke="url(#anim-flow)" stroke-width="4" stroke-linecap="round">
+      <animate attributeName="stroke-dasharray" values="0,900;900,0" dur="4.8s" repeatCount="indefinite" />
     </path>
 
     <!-- Animated Particle / State Pulse -->
     <circle cx="80" cy="186" r="10" fill="#00A86B" stroke="#F8FAFC" stroke-width="2">
-      <animateMotion path="M 0 10 Q 134 -94, 264 -30 T 528 -58" dur="4.8s" repeatCount="indefinite" />
+      <animateMotion path="M 0 10 Q 154 -94, 304 -30 T 608 -58" dur="4.8s" repeatCount="indefinite" />
       <animate attributeName="r" values="9;13;9" dur="1.6s" repeatCount="indefinite" />
     </circle>
 
     <!-- Progress Scrub Bar -->
-    <rect x="64" y="232" width="552" height="6" rx="3" fill="#1E293B" />
+    <rect x="64" y="232" width="632" height="6" rx="3" fill="#1E293B" />
     <rect x="64" y="232" width="0" height="6" rx="3" fill="url(#anim-flow)">
-      <animate attributeName="width" values="0;552;0" dur="9.6s" repeatCount="indefinite" />
+      <animate attributeName="width" values="0;632;0" dur="9.6s" repeatCount="indefinite" />
     </rect>
 
     ${stageCards}
-    <text x="32" y="402" font-size="11" fill="#64748B">Interactive Animated Concept Lesson · ${Math.max(4, Number(plan.durationSec) || 12)}s loop</text>
+    <text x="28" y="424" font-size="11" fill="#64748B">Interactive Animated Concept Lesson · ${Math.max(4, Number(plan.durationSec) || 12)}s loop</text>
   </svg>`;
 
   return sanitizeSvgMarkup(rawSvg);

@@ -298,13 +298,19 @@ export function evaluateSingleQuestionMarks(
   const posMarks = maxMarks;
   const negMarks = -1;
 
+  const formatOptionLabel = (optIdx: number): string => {
+    const letter = String.fromCharCode(65 + optIdx);
+    const optText = (q.options[optIdx] || '').trim();
+    return optText ? `${letter}: ${optText}` : `Option ${letter}`;
+  };
+
   return {
     isAttempted: true,
     isCorrect,
     marksAwarded: isCorrect ? posMarks : negMarks,
     maxMarks,
-    userAnswerLabel: `${String.fromCharCode(65 + r.selectedOption)}: ${q.options[r.selectedOption] || ''}`,
-    correctAnswerLabel: `${String.fromCharCode(65 + q.correctIndex)}: ${q.options[q.correctIndex] || ''}`,
+    userAnswerLabel: formatOptionLabel(r.selectedOption),
+    correctAnswerLabel: formatOptionLabel(q.correctIndex),
   };
 }
 
@@ -610,6 +616,13 @@ export function factorial(n: number): number {
   let res = 1;
   for (let i = 2; i <= n; i++) res *= i;
   return res;
+}
+
+export function formatFactorialDisplay(n: number): string {
+  if (!Number.isInteger(n) || n < 0) return 'Invalid';
+  if (n > 170) return 'Overflow (>170!)';
+  if (n <= 25) return factorialBigInt(n).toString();
+  return factorial(n).toExponential(6);
 }
 
 function factorialBigInt(n: number): bigint {
@@ -998,6 +1011,118 @@ export function generateChapterShardZ(
           c.chapterName.toLowerCase().includes(normalizedTarget))
     );
 
+  const ensureInlineLatexDelimiters = (text: string): string => {
+    const raw = String(text || '').trim();
+    if (!raw || raw.includes('$')) return raw;
+    if (/\\(?:frac|vec|oint|int|sum|sqrt|Delta|Phi|varepsilon|mu|lambda|sin|cos|tan|cdot|times|le|ge)\b/.test(raw)) {
+      return raw.replace(
+        /\(([^()]*\\[a-zA-Z]+[^()]*)\)/g,
+        (_match, inner) => `($${inner.trim()}$)`
+      );
+    }
+    return raw;
+  };
+
+  const getPhysicsChapterAuthenticQ1 = (
+    chapterLabel: string
+  ): ChapterShardTask['masteryQuestions'][number] => {
+    const ch = chapterLabel.toLowerCase();
+    if (/(electrostat|gauss|capacit|electric charge|potential)/i.test(ch)) {
+      return {
+        id: `sq-${chapter}-1-1`,
+        prompt:
+          'A point charge $+Q$ sits inside an asymmetric closed Gaussian surface. If the radius of a spherical Gaussian surface is doubled, the net electric flux $\\Phi_E$ leaving the surface:',
+        options: [
+          'Decreases by a factor of 4',
+          'Remains unchanged at $Q/\\varepsilon_0$',
+          'Doubles with surface area',
+          'Becomes zero by symmetry',
+        ],
+        correctIndex: 1,
+        explanation:
+          'By Gauss’s law, $\\Phi_E = \\oint \\vec{E}\\cdot d\\vec{A} = \\frac{q_{\\text{enc}}}{\\varepsilon_0}$ depends strictly on enclosed charge, independent of the closed surface dimensions.',
+      };
+    }
+    if (/(current|circuit|kirchhoff|ohm|resistor)/i.test(ch)) {
+      return {
+        id: `sq-${chapter}-1-1`,
+        prompt:
+          'At any junction of a steady-state DC network, Kirchhoff’s Current Law ($\\sum I_{\\text{in}} = \\sum I_{\\text{out}}$) is a direct consequence of conservation of:',
+        options: ['Linear momentum', 'Electric charge', 'Magnetic flux', 'Electrostatic potential'],
+        correctIndex: 1,
+        explanation:
+          'Steady current cannot accumulate or deplete net charge at a circuit node, directly enforcing conservation of charge.',
+      };
+    }
+    if (/(magnet|emi|induct|faraday|lenz|alternating|ac\b)/i.test(ch)) {
+      return {
+        id: `sq-${chapter}-1-1`,
+        prompt:
+          'A charged particle $+q$ moves with velocity $\\vec{v}$ in a pure static magnetic field $\\vec{B}$. The work done by the magnetic Lorentz force $q(\\vec{v}\\times\\vec{B})$ over any finite displacement is:',
+        options: [
+          'Always positive',
+          'Equal to $\\frac{1}{2}mv^2$',
+          'Identically zero',
+          'Proportional to $B^2$',
+        ],
+        correctIndex: 2,
+        explanation:
+          'Since magnetic force $q(\\vec{v}\\times\\vec{B})$ is always perpendicular to velocity $\\vec{v} = d\\vec{r}/dt$, instantaneous power $\\vec{F}_B\\cdot\\vec{v} = 0$, so work done is always zero.',
+      };
+    }
+    if (/(optic|lens|mirror|refract|wave|ydse|interfer)/i.test(ch)) {
+      return {
+        id: `sq-${chapter}-1-1`,
+        prompt:
+          'When monochromatic light passes from air ($n=1$) into glass ($n=1.5$), which quantity remains strictly unchanged?',
+        options: ['Speed $v$', 'Wavelength $\\lambda$', 'Frequency $f$', 'Wave number $k$'],
+        correctIndex: 2,
+        explanation:
+          'Frequency $f$ is fixed by the oscillating source and does not change across a boundary, while $v = c/n$ and $\\lambda = \\lambda_0/n$ decrease.',
+      };
+    }
+    if (/(modern|photoelectric|atom|nuclei|bohr|de broglie|semiconductor)/i.test(ch)) {
+      return {
+        id: `sq-${chapter}-1-1`,
+        prompt:
+          'In the photoelectric effect (above threshold frequency $\\nu_0$), increasing the incident frequency $\\nu$ at fixed intensity primarily increases the:',
+        options: [
+          'Saturation photocurrent',
+          'Work function $\\phi_0$',
+          'Maximum kinetic energy $K_{\\max}$',
+          'Threshold wavelength $\\lambda_0$',
+        ],
+        correctIndex: 2,
+        explanation:
+          'By Einstein’s photoelectric equation $K_{\\max} = h\\nu - \\phi_0$, higher frequency increases $K_{\\max}$ linearly while saturation current depends on photon flux.',
+      };
+    }
+    if (/(thermo|heat|kinetic theory|ktg|oscill|shm|sound)/i.test(ch)) {
+      return {
+        id: `sq-${chapter}-1-1`,
+        prompt:
+          'During a cyclic thermodynamic process returning a system to its exact initial state, which statement always holds?',
+        options: ['$\\Delta U = 0$ and $Q = W$', '$Q = 0$ always', '$W = 0$ always', '$\\Delta S_{\\text{univ}} = 0$ always'],
+        correctIndex: 0,
+        explanation:
+          'Internal energy $U$ is a state function, so over any complete cycle $\\Delta U = 0$, meaning $\\Delta Q = \\Delta W$ by the First Law.',
+      };
+    }
+    return {
+      id: `sq-${chapter}-1-1`,
+      prompt: `In ${chapter}, if an isolated system experiences zero net external force ($\\vec{F}_{\\text{ext}} = 0$), which physical quantity remains strictly conserved?`,
+      options: [
+        'Kinetic energy only',
+        'Total linear momentum $\\vec{P}$',
+        'Angular speed $\\omega$ only',
+        'Potential energy gradient',
+      ],
+      correctIndex: 1,
+      explanation:
+        'By Newton’s second law for a system of particles, $\\vec{F}_{\\text{ext}} = d\\vec{P}/dt = 0$ guarantees conservation of total linear momentum $\\vec{P}$, even during inelastic internal interactions.',
+    };
+  };
+
   const decorateShardsWithChapterMeta = (base: ChapterShardTask[]): ChapterShardTask[] => {
     if (!matchedNtaChapter) return base;
     return base.map((shard, idx) => {
@@ -1016,7 +1141,9 @@ export function generateChapterShardZ(
         title:
           ntaMicroShard?.title ||
           `ShardZ #${idx + 1}: ${matchedNtaChapter.unitName} in ${matchedNtaChapter.chapterName}`,
-        focusConcept: ntaMicroShard?.activeRecallPrompt || shard.focusConcept,
+        focusConcept: ensureInlineLatexDelimiters(
+          ntaMicroShard?.activeRecallPrompt || shard.focusConcept
+        ),
         formulaHook: formattedHook,
       };
     });
@@ -1027,25 +1154,13 @@ export function generateChapterShardZ(
       {
         id: `shard-${chapter}-1`,
         shardNumber: 1,
-        title: `ShardZ #1: Conservation Laws & Dimensional Analysis in ${chapter}`,
+        title: `ShardZ #1: Conservation Laws & Core Principles in ${chapter}`,
         durationMinutes: 15,
-        focusConcept: `Verify frame conditions, free-body resolution, and conservation principles in ${chapter}.`,
+        focusConcept: `Verify frame conditions, core laws, and conservation principles in ${chapter}.`,
         formulaHook:
           '$$\\vec{F}_{\\text{net}} = \\frac{d\\vec{p}}{dt}, \\quad W_{\\text{all}} = \\Delta K, \\quad \\tau_{\\text{ext}} = \\frac{d\\vec{L}}{dt}$$',
         masteryQuestions: [
-          {
-            id: `sq-${chapter}-1-1`,
-            prompt: `In ${chapter}, if an isolated system experiences zero net external force ($\\vec{F}_{\\text{ext}} = 0$), which physical quantity remains strictly conserved?`,
-            options: [
-              'Kinetic energy only',
-              'Total linear momentum $\\vec{P}$',
-              'Angular speed $\\omega$ only',
-              'Potential energy gradient',
-            ],
-            correctIndex: 1,
-            explanation:
-              'By Newton’s second law for a system of particles, $\\vec{F}_{\\text{ext}} = d\\vec{P}/dt = 0$ guarantees conservation of total linear momentum $\\vec{P}$, even during inelastic internal interactions.',
-          },
+          getPhysicsChapterAuthenticQ1(matchedNtaChapter?.chapterName || chapter),
           {
             id: `sq-${chapter}-1-2`,
             prompt: `When checking an analytical expression derived in ${chapter}, the argument inside $\\sin(\\omega t - kx)$ or $e^{-t/\\tau}$ must have dimensions:`,

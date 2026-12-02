@@ -1388,31 +1388,45 @@ export const CreateStudioPanel: React.FC<CreateStudioPanelProps> = ({
 
           {/* Right Cited Source Column (3 Cols) */}
           <div className="lg:col-span-3 rounded-2xl bg-white dark:bg-[#111827] border border-[#E2E8F0] dark:border-white/[0.08] p-5 space-y-4">
-            <h2 className="font-semibold tracking-[-0.02em] text-base text-[#0F172A] dark:text-[#F8FAFC]">
-              Cited Source
-            </h2>
-            <div className="rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] divide-y divide-[#E2E8F0] dark:divide-white/[0.08] text-xs">
-              <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
-                <FileText className="w-4 h-4 text-slate-400 shrink-0" />
-                <span>
-                  {selectedMaterial?.title ||
-                    selectedMaterialTitle ||
-                    `${activePreset} Interactive Simulation`}
-                </span>
-              </div>
-              {selectedMaterial && (
-                <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
-                  <FileText className="w-4 h-4 text-slate-400 shrink-0" />
-                  <span>
-                    {selectedMaterial.chapter} · {sourcePageLabel}
-                  </span>
-                </div>
-              )}
-              <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
-                <Layers className="w-4 h-4 text-slate-400 shrink-0" />
-                <span>Preset: {activePreset}{activePreset === 'Incline' ? ` (${inclineAngleDeg}°)` : ''}</span>
-              </div>
-            </div>
+            {(() => {
+              const presetSubject =
+                activePreset === 'VSEPR'
+                  ? 'Chemistry'
+                  : activePreset === 'Parabola' || activePreset === 'Ellipse'
+                  ? 'Mathematics'
+                  : 'Physics';
+              const isMatchingSelected =
+                selectedMaterial && selectedMaterial.subject === presetSubject;
+              return (
+                <>
+                  <h2 className="font-semibold tracking-[-0.02em] text-base text-[#0F172A] dark:text-[#F8FAFC]">
+                    Cited Source
+                  </h2>
+                  <div className="rounded-xl border border-[#E2E8F0] dark:border-white/[0.08] divide-y divide-[#E2E8F0] dark:divide-white/[0.08] text-xs">
+                    <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                      <FileText className="w-4 h-4 text-slate-400 shrink-0" />
+                      <span>
+                        {isMatchingSelected
+                          ? selectedMaterial.title
+                          : 'NCERT / JEE Standard Reference'}
+                      </span>
+                    </div>
+                    <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                      <FileText className="w-4 h-4 text-slate-400 shrink-0" />
+                      <span>
+                        {isMatchingSelected
+                          ? `${selectedMaterial.chapter} · ${sourcePageLabel}`
+                          : `${presetSubject} · Interactive Model`}
+                      </span>
+                    </div>
+                    <div className="p-3 flex items-center gap-2.5 font-medium text-[#0F172A] dark:text-[#F8FAFC]">
+                      <Layers className="w-4 h-4 text-slate-400 shrink-0" />
+                      <span>Preset: {activePreset}{activePreset === 'Incline' ? ` (${inclineAngleDeg}°)` : ''}</span>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
 
             <button
               type="button"

@@ -110,3 +110,15 @@ test('AST math parser evaluates scientific notation magnitudes like Avogadro num
   const sinRad = safeEvaluateMathExpression('sin(pi / 6)', 0, {}, 'rad');
   assert.ok(sinDeg !== null && sinRad !== null && Math.abs(sinDeg - sinRad) < 1e-9);
 });
+
+test('AST math parser supports inline factorial (!), nCr, and nPr without breaking graph parameter c', () => {
+  assert.equal(safeEvaluateMathExpression('5!', 0), 120);
+  const f25 = safeEvaluateMathExpression('25!', 0);
+  assert.ok(f25 !== null && Math.abs(f25 - 1.5511210043330986e25) / 1.5511210043330986e25 < 1e-12);
+  assert.equal(safeEvaluateMathExpression('180 C 2', 0), 16110);
+  assert.equal(safeEvaluateMathExpression('180 P 2', 0), 32220);
+  assert.equal(safeEvaluateMathExpression('ncr(10, 3)', 0), 120);
+  assert.equal(safeEvaluateMathExpression('npr(10, 3)', 0), 720);
+  // Lowercase variable c in polynomial graph expressions still evaluates normally
+  assert.equal(safeEvaluateMathExpression('2*x^2 + b*x + c', 3, { b: 2, c: 5 }), 29);
+});

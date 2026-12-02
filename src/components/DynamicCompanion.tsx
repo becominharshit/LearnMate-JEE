@@ -321,12 +321,21 @@ export const DynamicCompanion: React.FC<DynamicCompanionProps> = ({
                           {shard.durationMinutes}m
                         </span>
                       </div>
-                      <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
-                        {shard.activeRecallPrompt}
-                      </p>
-                      <div className="flex items-center justify-between pt-1">
+                      <div className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+                        <MathRichText content={shard.activeRecallPrompt} inline />
+                      </div>
+                      <div className="flex items-center justify-between pt-1 gap-2">
                         <span className="text-[10px] text-[#2563EB] dark:text-blue-400 truncate max-w-[180px]">
-                          {matchedChapter.keyFormulasLatex[0] || matchedChapter.unitName}
+                          <MathRichText
+                            content={
+                              matchedChapter.keyFormulasLatex[0]
+                                ? matchedChapter.keyFormulasLatex[0].includes('$')
+                                  ? matchedChapter.keyFormulasLatex[0]
+                                  : `$${matchedChapter.keyFormulasLatex[0]}$`
+                                : matchedChapter.unitName
+                            }
+                            inline
+                          />
                         </span>
                         <button
                           type="button"

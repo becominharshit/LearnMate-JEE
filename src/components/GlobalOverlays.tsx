@@ -53,6 +53,7 @@ import {
   computeCombination,
   computePermutation,
   computeFactorial,
+  formatFactorialDisplay,
   computeDeterminant3x3,
   computeVectorOps,
   calculateStatistics,
@@ -566,7 +567,10 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setActiveTab(tab.id as any)}
+                onClick={() => {
+                  setActiveTab(tab.id as any);
+                  setErrorText(null);
+                }}
                 className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors cursor-pointer ${
                   active
                     ? 'btn-brand border-transparent'
@@ -1864,8 +1868,8 @@ export const StudyToolsDrawer: React.FC<StudyToolsDrawerProps> = ({
                       <div className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
                         Factorial (n!)
                       </div>
-                      <div className="tabular-nums font-bold text-base text-amber-700 dark:text-amber-300 mt-0.5">
-                        {computeFactorial(Math.min(20, combN))}
+                      <div className="tabular-nums font-bold text-sm break-all text-amber-700 dark:text-amber-300 mt-0.5">
+                        {formatFactorialDisplay(combN)}
                       </div>
                     </div>
                   </div>
@@ -2417,6 +2421,7 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
   const storageKey = `learnmate_voice_history_${activeUid}_${chapterTitle.replace(/\s+/g, '_').toLowerCase()}`;
   const [activeView, setActiveView] = useState<'live' | 'history'>('live');
   const [teacherPersona, setTeacherPersona] = useState<VoiceTeacherPersonaId>('hinglish_faculty');
+  const [voiceContextMode, setVoiceContextMode] = useState<'open_jee' | 'strict_material'>('open_jee');
   const [connected, setConnected] = useState(false);
   const [micActive, setMicActive] = useState(false);
   const [aiSpeaking, setAiSpeaking] = useState(false);
@@ -2799,7 +2804,7 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
               ? 'Hinglish'
               : 'English',
           context: materialContext || `Active Chapter: ${chapterTitle}`,
-          contextMode: materialContext ? 'strict_material' : 'open_jee',
+          contextMode: voiceContextMode,
         },
         'POST',
         { signal: AbortSignal.timeout(30_000) }
@@ -3168,6 +3173,21 @@ export const LiveVoiceTutorModal: React.FC<LiveVoiceTutorModalProps> = ({
               </button>
             )}
 
+            <button
+              type="button"
+              onClick={() =>
+                setVoiceContextMode((m) => (m === 'open_jee' ? 'strict_material' : 'open_jee'))
+              }
+              title="Switch between full JEE syllabus and current chapter notes"
+              className={`px-2 py-1 rounded-md text-[10px] font-semibold border whitespace-nowrap cursor-pointer shrink-0 transition-colors ${
+                voiceContextMode === 'strict_material'
+                  ? 'bg-amber-500/15 border-amber-500/35 text-amber-700 dark:text-amber-300'
+                  : 'bg-blue-500/10 border-blue-500/25 text-[#2563EB] dark:text-blue-300'
+              }`}
+            >
+              {voiceContextMode === 'strict_material' ? 'Strict Notes' : 'Open JEE'}
+            </button>
+
             <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar">
               {[
                 { label: 'Step-by-step', prompt: `Walk me through ${chapterTitle} step by step` },
@@ -3402,7 +3422,7 @@ interface ProfileModalProps {
   xp: number;
   level: number;
   onClose: () => void;
-  onSaveProfile: (updated: StudentProfileData) => Promise<void>;
+  onSaveProfile: (updated: StudentProfileData) => Promise<{ cloudSynced: boolean; reason?: string } | void>;
   onExportUserData: () => void;
   onOpenLegalModal: (tab: LegalModalTabId) => void;
   onSignOut: () => Promise<void>;
@@ -3423,7 +3443,7 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
 }) => {
   const [formState, setFormState] = useState<StudentProfileData>(profile);
   const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<{ text: string; synced: boolean } | null>(null);
   const [workspaceConnected, setWorkspaceConnected] = useState<boolean>(
     Boolean(getWorkspaceAccessToken())
   );
@@ -3446,9 +3466,22 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
     e.preventDefault();
     setSaving(true);
     try {
-      await onSaveProfile(formState);
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 2500);
+      const res = await onSaveProfile(formState);
+      if (res && res.cloudSynced === false) {
+        setSavedNotice({
+          synced: false,
+          text:
+            res.reason === 'unverified'
+              ? 'Saved on this device. Verify your email to enable cloud sync.'
+              : 'Saved on this device. Cloud sync requires verified email & active Firestore.',
+        });
+      } else {
+        setSavedNotice({
+          synced: true,
+          text: 'Profile preferences saved and synced to your account!',
+        });
+      }
+      setTimeout(() => setSavedNotice(null), 3500);
     } finally {
       setSaving(false);
     }
@@ -3713,8 +3746,14 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({
           </div>
 
           {savedNotice && (
-            <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-[#00A86B] dark:text-emerald-300 font-semibold text-center">
-              Profile preferences saved and synced to your account!
+            <div
+              className={`p-2.5 rounded-xl border font-semibold text-center ${
+                savedNotice.synced
+                  ? 'bg-emerald-500/10 border-emerald-500/25 text-[#00A86B] dark:text-emerald-300'
+                  : 'bg-amber-500/10 border-amber-500/25 text-amber-700 dark:text-amber-300'
+              }`}
+            >
+              {savedNotice.text}
             </div>
           )}
 
