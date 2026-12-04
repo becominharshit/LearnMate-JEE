@@ -1,12 +1,20 @@
 import React from 'react';
 import { PracticeDashboardView, MistakeNotebookEntry } from './RevisePracticeProgressCBT';
-import { CBTQuestion, ConvertedTestRecord, ExamTrack } from '../utils/jeeEngine';
+import {
+  CBTQuestion,
+  ConvertedPaperPattern,
+  ConvertedTestRecord,
+  ExamTrack,
+} from '../utils/jeeEngine';
 
 export interface PracticeWorkspaceViewProps {
   onStartCBTMock: (mode?: ExamTrack, options?: { resume?: boolean }) => void;
   onLaunchPaperCBT?: (paperTitle: string, examMode: ExamTrack, questions: CBTQuestion[]) => void;
   onOpenCustomTestModal: () => void;
-  onOpenConvertOfflineModal: () => void;
+  onOpenConvertOfflineModal: (prefill?: {
+    initialTitle?: string;
+    initialPattern?: ConvertedPaperPattern;
+  }) => void;
   convertedTests: ConvertedTestRecord[];
   onLaunchConvertedTest: (record: ConvertedTestRecord) => void;
   onDeleteConvertedTest: (testId: string) => void;

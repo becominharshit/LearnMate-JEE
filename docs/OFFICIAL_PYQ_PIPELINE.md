@@ -60,3 +60,27 @@ For JEE Advanced multi-correct questions, set `"questionType": "Multi-Correct"` 
    npm run lint
    npm test
    ```
+
+---
+
+## 4. Direct Official PDF -> Verified PYQ Pack Extractor (`npm run extract:official-pdf`)
+You can ingest an official **NTA JEE Main** or **IIT JEE Advanced** Question Paper PDF alongside its **Official Final Answer Key PDF** in one command (using `--paper-id` matching the 2020–2026 catalog ID so it immediately lights up in the CBT Simulator):
+
+```bash
+npm run extract:official-pdf -- \
+  --paper ./pdfs/jee-main-2024-jan27-shift1.pdf \
+  --key ./pdfs/nta-final-key-2024-s1.pdf \
+  --exam "JEE Main" \
+  --year 2024 \
+  --session "Session 1" \
+  --shift "Shift 1" \
+  --date "Jan 27 Morning" \
+  --paper-id "jee-2024-s1-sh1"
+```
+
+What this automates:
+1. Extracts verbatim KaTeX stems, options, numericals, and diagram flags (`hasDiagram`) across Physics, Chemistry, and Mathematics.
+2. Cross-checks every question against the **Official Final Answer Key PDF**, overrides any discrepancy, marks dropped/bonus items, and flags diagram-dependent questions for visual review.
+3. Writes client-safe key-stripped JSON to `public/pyq-packs/<paperId>.json`, updates server-only keys in `src/server/data/ingestedPyqKeys.json`, and registers the paper in `public/pyq-packs/official-papers-manifest.json` so **Practice -> Official Papers -> Launch in CBT** serves the full official paper immediately!
+
+Use `--dry-run` first if you want to inspect the extraction & answer-key match counts before writing files.

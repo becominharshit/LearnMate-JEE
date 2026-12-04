@@ -2916,7 +2916,10 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
                         formulas: currentPageData.sections.flatMap((s) => s.formulas || []),
                         summaryEnglish: currentPageData.aiTutorSummary.english,
                       });
-                      const quick = currentPageData.quickNotes || fallbackQuick;
+                      const quick =
+                        activeBundle?.chapterQuickNotes ||
+                        currentPageData.quickNotes ||
+                        fallbackQuick;
                       return (
                         <section
                           aria-label="Quick Notes"
@@ -2926,15 +2929,20 @@ export const StudyWorkspaceView: React.FC<StudyViewProps> = ({
                           <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0] dark:border-white/[0.08]">
                             <div>
                               <h2 className="text-lg sm:text-xl font-bold tracking-[-0.02em] text-[#0F172A] dark:text-[#F8FAFC]">
-                                Quick Notes · High-Yield Revision Sheet
+                                Quick Notes · 1-Page Rapid Revision Sheet
                               </h2>
                               <p className="text-xs text-[#475569] dark:text-[#94A3B8] mt-0.5">
-                                {selectedMaterial.chapter} ·{' '}
-                                {currentPageData.timestampRange || `Page ${currentPageData.pageNumber}`}
+                                {selectedMaterial.chapter} · Formula Box, High-Yield Rules &amp; Traps
                               </p>
                             </div>
-                            <span className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#2563EB]/10 text-[#2563EB] dark:text-blue-300 border border-[#2563EB]/20">
-                              1-Page Sprint
+                            <span
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border ${
+                                activeBundle?.synthesizedByAi
+                                  ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
+                                  : 'bg-[#2563EB]/10 text-[#2563EB] dark:text-blue-300 border-[#2563EB]/20'
+                              }`}
+                            >
+                              {activeBundle?.synthesizedByAi ? 'AI-Synthesized 1-Page' : '1-Page Sprint'}
                             </span>
                           </div>
 

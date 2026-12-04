@@ -18,6 +18,9 @@ import {
   Camera,
   Trash2,
   Loader2,
+  Search,
+  ShieldCheck,
+  ExternalLink,
 } from 'lucide-react';
 import {
   MindMapNodeItem,
@@ -26,12 +29,18 @@ import {
   StickyNoteData,
   FormulaCardEntry,
 } from '../data/jeeInitialContent';
-import { fetchStrippedPyqPack } from '../services/pyqBankClient';
+import {
+  fetchStrippedPyqPack,
+  fetchOfficialPapersManifest,
+  fetchOfficialShiftPack,
+  OfficialPaperManifestItem,
+} from '../services/pyqBankClient';
 import {
   CBTQuestion,
   CBTQuestionResponse,
   CBTMockSummary,
   canonicalizeNtaChapter,
+  ConvertedPaperPattern,
   ConvertedTestRecord,
   QuestionAttemptDetail,
   ErrorRootCauseTag,
@@ -1837,7 +1846,10 @@ interface PracticeViewProps {
   onLaunchPaperCBT?: (paperTitle: string, examMode: ExamTrack, questions: CBTQuestion[]) => void;
   onOpenInstantPractice: (paperTitle: string, customQuestions?: CBTQuestion[]) => void;
   onOpenCustomTestModal?: () => void;
-  onOpenConvertOfflineModal?: () => void;
+  onOpenConvertOfflineModal?: (prefill?: {
+    initialTitle?: string;
+    initialPattern?: ConvertedPaperPattern;
+  }) => void;
   convertedTests?: ConvertedTestRecord[];
   onLaunchConvertedTest?: (record: ConvertedTestRecord) => void;
   onDeleteConvertedTest?: (testId: string) => void;
@@ -1874,6 +1886,11 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
     | '2021'
     | '2020'
   >('All');
+  const [paperSessionFilter, setPaperSessionFilter] = useState<string>('All');
+  const [paperStatusFilter, setPaperStatusFilter] = useState<'All' | 'Ready'>('All');
+  const [paperSearchQuery, setPaperSearchQuery] = useState<string>('');
+  const [launchingPaperId, setLaunchingPaperId] = useState<string | null>(null);
+  const [officialManifest, setOfficialManifest] = useState<OfficialPaperManifestItem[]>([]);
   const [packQuestions, setPackQuestions] = useState<
     Array<CBTQuestion & { paperId?: string; year?: number }>
   >([]);
@@ -1889,14 +1906,18 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
     setSavedDraft(loadCbtInProgressDraft());
     let active = true;
     Promise.allSettled([
+      fetchOfficialPapersManifest(),
       fetchLazyPyqPack('jee-main-shifts'),
       fetchLazyPyqPack('jee-advanced-papers'),
       fetchStrippedPyqPack('jee-main-mock-75'),
       fetchStrippedPyqPack('jee-advanced-mock'),
       fetchStrippedPyqPack('neet-ug-papers'),
       fetchStrippedPyqPack('bitsat-papers'),
-    ]).then(([mainShiftRes, advShiftRes, main75Res, advMockRes, neetRes, bitsatRes]) => {
+    ]).then(([manifestRes, mainShiftRes, advShiftRes, main75Res, advMockRes, neetRes, bitsatRes]) => {
       if (!active) return;
+      if (manifestRes.status === 'fulfilled' && Array.isArray(manifestRes.value)) {
+        setOfficialManifest(manifestRes.value);
+      }
       const normalizePack = (packData: any, examType: ExamTrack) => {
         const list = Array.isArray(packData?.questions) ? packData.questions : [];
         return list.map((q: any, idx: number) => ({
@@ -1991,16 +2012,71 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
   >('Must-Do');
   const [customCount, setCustomCount] = useState<number>(10);
 
+  const officialManifestMap = useMemo(() => {
+    const map = new Map<string, OfficialPaperManifestItem>();
+    for (const entry of officialManifest) {
+      map.set(entry.paperId, entry);
+    }
+    return map;
+  }, [officialManifest]);
+
+  const shiftSampleCountMap = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const q of packQuestions) {
+      if (q.paperId) counts.set(q.paperId, (counts.get(q.paperId) || 0) + 1);
+    }
+    return counts;
+  }, [packQuestions]);
+
+  const availablePaperSessions = useMemo(() => {
+    const matchingYearOrTrack = OFFICIAL_PAPERS_LIST.filter((p) => {
+      if (paperFilter === 'All') return true;
+      if (paperFilter === 'JEE Main') return p.examType === 'JEE Main';
+      if (paperFilter === 'JEE Advanced') return p.examType === 'JEE Advanced';
+      if (paperFilter === 'NEET UG') return p.examType === 'NEET UG';
+      if (paperFilter === 'BITSAT') return p.examType === 'BITSAT';
+      return String(p.year) === paperFilter;
+    });
+    const set = new Set<string>(matchingYearOrTrack.map((p) => p.session));
+    return ['All', ...Array.from(set)];
+  }, [paperFilter]);
+
+  const findConvertedTestForShift = (paperItem: (typeof OFFICIAL_PAPERS_LIST)[number]) => {
+    const targetLower = paperItem.paper.toLowerCase();
+    return convertedTests.find(
+      (ct) =>
+        ct.title.toLowerCase() === targetLower ||
+        ct.title.toLowerCase().includes(paperItem.id.toLowerCase())
+    );
+  };
+
   const filteredPapers = OFFICIAL_PAPERS_LIST.filter((p) => {
-    const isAdv = p.paper.includes('Advanced');
-    const isNeet = p.paper.includes('NEET UG');
-    const isBitsat = p.paper.includes('BITSAT');
-    if (paperFilter === 'All') return true;
-    if (paperFilter === 'JEE Main') return !isAdv && !isNeet && !isBitsat;
-    if (paperFilter === 'JEE Advanced') return isAdv;
-    if (paperFilter === 'NEET UG') return isNeet;
-    if (paperFilter === 'BITSAT') return isBitsat;
-    return String(p.year) === paperFilter;
+    const isAdv = p.examType === 'JEE Advanced' || p.paper.includes('Advanced');
+    const isNeet = p.examType === 'NEET UG' || p.paper.includes('NEET UG');
+    const isBitsat = p.examType === 'BITSAT' || p.paper.includes('BITSAT');
+    let baseMatch = true;
+    if (paperFilter === 'JEE Main') baseMatch = !isAdv && !isNeet && !isBitsat;
+    else if (paperFilter === 'JEE Advanced') baseMatch = isAdv;
+    else if (paperFilter === 'NEET UG') baseMatch = isNeet;
+    else if (paperFilter === 'BITSAT') baseMatch = isBitsat;
+    else if (paperFilter !== 'All') baseMatch = String(p.year) === paperFilter;
+
+    if (!baseMatch) return false;
+    if (paperSessionFilter !== 'All' && p.session !== paperSessionFilter) return false;
+
+    if (paperStatusFilter === 'Ready') {
+      const hasManifest = officialManifestMap.has(p.id);
+      const hasSample = (shiftSampleCountMap.get(p.id) || 0) > 0;
+      const hasConverted = Boolean(findConvertedTestForShift(p));
+      if (!hasManifest && !hasSample && !hasConverted && !isNeet && !isBitsat) return false;
+    }
+
+    if (paperSearchQuery.trim()) {
+      const q = paperSearchQuery.trim().toLowerCase();
+      const hay = `${p.paper} ${p.year} ${p.session} ${p.shift} ${p.examDate}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
   });
 
   const combinedPyqPool = useMemo(() => {
@@ -2047,29 +2123,33 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
     [combinedPyqPool, customSubjects, customBucket]
   );
 
-  const getQuestionsForOfficialPaper = (paperItem: (typeof OFFICIAL_PAPERS_LIST)[number]): CBTQuestion[] => {
+  // Strict honesty: never pad un-ingested shift slots with unrelated questions
+  const getGenuineShiftQuestions = (
+    paperItem: (typeof OFFICIAL_PAPERS_LIST)[number]
+  ): CBTQuestion[] => {
     if (paperItem.paper.includes('NEET UG')) return neetBankQs;
     if (paperItem.paper.includes('BITSAT')) return bitsatBankQs;
-    const isAdv = paperItem.paper.includes('Advanced');
-    const exactShift = packQuestions.filter((q) => q.paperId === paperItem.id);
-    const sameYear = packQuestions.filter(
-      (q) =>
-        q.paperId !== paperItem.id &&
-        String(q.year || '') === String(paperItem.year) &&
-        (isAdv ? q.examType === 'JEE Advanced' : q.examType === 'JEE Main')
-    );
-    const fallbackPool = isAdv ? advBankQs : mainBankQs.slice(0, 12);
-    const seen = new Set<string>();
-    const combined: CBTQuestion[] = [];
-    for (const q of [...exactShift, ...sameYear, ...fallbackPool]) {
-      if (!seen.has(q.id)) {
-        seen.add(q.id);
-        combined.push(q);
+    return packQuestions.filter((q) => q.paperId === paperItem.id);
+  };
+
+  const handleLaunchManifestOfficialPaper = async (
+    paperItem: (typeof OFFICIAL_PAPERS_LIST)[number],
+    mode: 'cbt' | 'instant'
+  ) => {
+    setLaunchingPaperId(paperItem.id);
+    try {
+      const qs = await fetchOfficialShiftPack(paperItem.id, paperItem.examType);
+      if (qs.length > 0) {
+        const numbered = qs.map((q, idx) => ({ ...q, number: idx + 1 }));
+        if (mode === 'cbt' && onLaunchPaperCBT) {
+          onLaunchPaperCBT(paperItem.paper, paperItem.examType, numbered);
+        } else {
+          onOpenInstantPractice(paperItem.paper, numbered);
+        }
       }
-      if (combined.length >= 10 && exactShift.length === 0) break;
-      if (exactShift.length > 0 && combined.length >= Math.max(exactShift.length, 6)) break;
+    } finally {
+      setLaunchingPaperId(null);
     }
-    return combined;
   };
 
   const handleToggleCustomSubject = (subj: 'Physics' | 'Chemistry' | 'Mathematics') => {
@@ -2138,7 +2218,7 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
           {onOpenConvertOfflineModal && (
             <button
               type="button"
-              onClick={onOpenConvertOfflineModal}
+              onClick={() => onOpenConvertOfflineModal()}
               className="ml-1 inline-flex items-center gap-1.5 px-3 py-1.5 sm:px-3.5 sm:py-2 rounded-lg border border-[#CBD5E1] dark:border-white/[0.14] bg-white dark:bg-[#1E293B] hover:bg-[#F8FAFF] dark:hover:bg-[#283548] text-[#0F172A] dark:text-[#F8FAFC] text-xs font-semibold transition-colors cursor-pointer"
             >
               <Camera className="w-3.5 h-3.5 text-[#00A86B]" />
@@ -2226,7 +2306,7 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
           {onOpenConvertOfflineModal && (
             <button
               type="button"
-              onClick={onOpenConvertOfflineModal}
+              onClick={() => onOpenConvertOfflineModal()}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#00A86B] hover:bg-[#059669] text-white text-xs font-semibold transition-colors cursor-pointer"
             >
               <Camera className="w-3.5 h-3.5" />
@@ -2257,125 +2337,345 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
         </div>
       </div>
 
-      {/* SUB-TAB 1: OFFICIAL PAPERS */}
+      {/* SUB-TAB 1: OFFICIAL PAPERS (2020–2026 ALL SHIFTS + ARCHIVE INTEGRITY) */}
       {activeSubTab === 'Official Papers' && (
-        <div className="bg-white dark:bg-[#111827] rounded-2xl border border-[#E2E8F0] dark:border-white/[0.08] overflow-hidden">
-          <div className="p-4 border-b border-[#E2E8F0] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {(
-                [
-                  'All',
-                  'JEE Main',
-                  'JEE Advanced',
-                  'NEET UG',
-                  'BITSAT',
-                  '2026',
-                  '2025',
-                  '2024',
-                  '2023',
-                  '2022',
-                  '2021',
-                  '2020',
-                ] as const
-              ).map((f) => (
-                <button
-                  key={f}
-                  type="button"
-                  onClick={() => setPaperFilter(f)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                    paperFilter === f
-                      ? 'bg-[#2563EB] text-white'
-                      : 'bg-[#F8FAFF] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8] hover:bg-[#EEF2FF] dark:hover:bg-[#283548] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
-                  }`}
-                >
-                  {f}
-                </button>
-              ))}
+        <div className="space-y-4">
+          {/* Archive Authenticity & Trustworthiness Notice */}
+          <div className="rounded-2xl border border-[#E2E8F0] dark:border-white/[0.08] bg-white dark:bg-[#111827] p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-8 h-8 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 mt-0.5">
+                <ShieldCheck className="w-4 h-4" />
+              </div>
+              <div className="space-y-0.5 text-xs">
+                <div className="font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                  Verified Archive Integrity (2020–2026 NTA JEE Main &amp; IIT JEE Advanced)
+                </div>
+                <p className="text-[#475569] dark:text-[#94A3B8] leading-relaxed">
+                  Official shifts display verbatim badges honestly:{' '}
+                  <strong className="text-emerald-700 dark:text-emerald-300 tabular-nums">
+                    {officialManifest.length} Official Verified PDF Pack{officialManifest.length === 1 ? '' : 's'}
+                  </strong>
+                  {' · '}
+                  <strong className="text-amber-700 dark:text-amber-300 tabular-nums">
+                    {shiftSampleCountMap.size} Reconstructed Sample Shift{shiftSampleCountMap.size === 1 ? '' : 's'}
+                  </strong>
+                  {' · '}
+                  <span className="tabular-nums">
+                    {OFFICIAL_PAPERS_LIST.filter((p) => p.examType === 'JEE Main').length} JEE Main Shifts (2020–2026)
+                  </span>
+                  . Un-ingested shifts never pad unrelated mock questions — click{' '}
+                  <strong>Import Official NTA PDF → CBT</strong> on any shift to digitize your downloaded NTA/IIT PDF directly.
+                </p>
+              </div>
             </div>
-            <span className="text-xs tabular-nums font-medium text-[#64748B] dark:text-[#94A3B8]">
-              {filteredPapers.length} Papers (2020–2026)
-            </span>
+            <div className="flex items-center gap-2 shrink-0 text-[11px] font-semibold">
+              <a
+                href="https://jeemain.nta.nic.in/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-[#F8FAFF] dark:bg-[#1E293B] text-[#2563EB] dark:text-[#60A5FA] hover:underline inline-flex items-center gap-1"
+              >
+                <span>NTA Archive</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              <a
+                href="https://jeeadv.ac.in/archive.html"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-[#F8FAFF] dark:bg-[#1E293B] text-[#7C3AED] dark:text-[#A78BFA] hover:underline inline-flex items-center gap-1"
+              >
+                <span>IIT Adv Archive</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
           </div>
 
-          <div className="divide-y divide-[#E2E8F0] dark:divide-white/[0.06]">
-            {filteredPapers.map((paperItem) => {
-              const isAdv = paperItem.paper.includes('Advanced');
-              const isNeet = paperItem.paper.includes('NEET UG');
-              const isBitsat = paperItem.paper.includes('BITSAT');
-              const paperTrack: ExamTrack = isAdv
-                ? 'JEE Advanced'
-                : isNeet
-                ? 'NEET UG'
-                : isBitsat
-                ? 'BITSAT'
-                : 'JEE Main';
-              return (
-                <div
-                  key={paperItem.id}
-                  className="p-4 sm:px-6 flex flex-wrap items-center justify-between gap-4 hover:bg-[#F8FAFF] dark:hover:bg-[#1E293B]/60 transition-colors"
-                >
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase tracking-wide border ${
-                          isAdv
-                            ? 'bg-[#7C3AED]/10 border-[#7C3AED]/25 text-[#7C3AED] dark:text-[#A78BFA]'
-                            : isNeet
-                            ? 'bg-[#00A86B]/10 border-[#00A86B]/25 text-[#00A86B]'
-                            : isBitsat
-                            ? 'bg-rose-500/10 border-rose-500/20 text-rose-700 dark:text-rose-400'
-                            : 'bg-[#2563EB]/10 border-[#2563EB]/25 text-[#2563EB] dark:text-[#60A5FA]'
-                        }`}
-                      >
-                        {paperTrack}
-                      </span>
-                      <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
-                        {paperItem.paper}
-                      </span>
-                    </div>
-                    <div className="text-xs text-[#64748B] dark:text-[#94A3B8] flex flex-wrap items-center gap-2 sm:gap-3 tabular-nums">
-                      <span>{paperItem.year}</span>
-                      <span>·</span>
-                      <span>{paperItem.session}</span>
-                      <span>·</span>
-                      <span>{paperItem.shift}</span>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
+          <div className="bg-white dark:bg-[#111827] rounded-2xl border border-[#E2E8F0] dark:border-white/[0.08] overflow-hidden">
+            <div className="p-4 border-b border-[#E2E8F0] dark:border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {(
+                    [
+                      'All',
+                      'JEE Main',
+                      'JEE Advanced',
+                      'NEET UG',
+                      'BITSAT',
+                      '2026',
+                      '2025',
+                      '2024',
+                      '2023',
+                      '2022',
+                      '2021',
+                      '2020',
+                    ] as const
+                  ).map((f) => (
                     <button
-                      type="button"
-                      onClick={() =>
-                        onOpenInstantPractice(
-                          paperItem.paper,
-                          getQuestionsForOfficialPaper(paperItem)
-                        )
-                      }
-                      className="px-3.5 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer transition-colors"
-                    >
-                      Practice (Instant Solver)
-                    </button>
-                    <button
+                      key={f}
                       type="button"
                       onClick={() => {
-                        const paperQs = getQuestionsForOfficialPaper(paperItem).map((q, idx) => ({
-                          ...q,
-                          number: idx + 1,
-                        }));
-                        if (onLaunchPaperCBT && paperQs.length > 0) {
-                          onLaunchPaperCBT(paperItem.paper, paperTrack, paperQs);
-                        } else {
-                          onStartCBTMock(paperTrack);
-                        }
+                        setPaperFilter(f);
+                        setPaperSessionFilter('All');
                       }}
-                      className="px-3.5 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer transition-colors"
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                        paperFilter === f
+                          ? 'bg-[#2563EB] text-white'
+                          : 'bg-[#F8FAFF] dark:bg-[#1E293B] text-[#475569] dark:text-[#94A3B8] hover:bg-[#EEF2FF] dark:hover:bg-[#283548] hover:text-[#0F172A] dark:hover:text-[#F8FAFC]'
+                      }`}
                     >
-                      CBT Mode →
+                      {f}
                     </button>
+                  ))}
+                </div>
+                <span className="text-xs tabular-nums font-medium text-[#64748B] dark:text-[#94A3B8]">
+                  {filteredPapers.length} Shift{filteredPapers.length === 1 ? '' : 's'} (2020–2026)
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="relative flex-1 min-w-[200px] max-w-sm">
+                  <Search className="w-3.5 h-3.5 text-[#64748B] dark:text-[#94A3B8] absolute left-3 top-2.5" />
+                  <input
+                    type="search"
+                    value={paperSearchQuery}
+                    onChange={(e) => setPaperSearchQuery(e.target.value)}
+                    placeholder="Search date, shift, or exam (e.g., Jan 27, Sep, 2021)..."
+                    aria-label="Search official exam papers by date or shift"
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-[#F8FAFF] dark:bg-[#1E293B] text-xs text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <select
+                    aria-label="Filter official papers by session"
+                    value={paperSessionFilter}
+                    onChange={(e) => setPaperSessionFilter(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC]"
+                  >
+                    {availablePaperSessions.map((sess) => (
+                      <option key={sess} value={sess}>
+                        {sess === 'All' ? 'All Sessions' : sess}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="inline-flex rounded-lg border border-[#E2E8F0] dark:border-white/[0.08] bg-[#F8FAFF] dark:bg-[#1E293B] p-0.5">
+                    {(['All', 'Ready'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setPaperStatusFilter(st)}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
+                          paperStatusFilter === st
+                            ? 'bg-white dark:bg-[#111827] text-[#0F172A] dark:text-[#F8FAFC] shadow-2xs'
+                            : 'text-[#64748B] dark:text-[#94A3B8]'
+                        }`}
+                      >
+                        {st === 'All' ? 'All Shifts' : 'Ready in CBT'}
+                      </button>
+                    ))}
                   </div>
                 </div>
-              );
-            })}
+              </div>
+            </div>
+
+            {filteredPapers.length === 0 ? (
+              <div className="p-8 text-center text-xs text-[#64748B] dark:text-[#94A3B8]">
+                No official exam shifts match your current filter. Reset filters or search by year/session.
+              </div>
+            ) : (
+              <div className="divide-y divide-[#E2E8F0] dark:divide-white/[0.06] max-h-[680px] overflow-y-auto">
+                {filteredPapers.map((paperItem) => {
+                  const isAdv = paperItem.examType === 'JEE Advanced' || paperItem.paper.includes('Advanced');
+                  const isNeet = paperItem.examType === 'NEET UG' || paperItem.paper.includes('NEET UG');
+                  const isBitsat = paperItem.examType === 'BITSAT' || paperItem.paper.includes('BITSAT');
+                  const paperTrack: ExamTrack = isAdv
+                    ? 'JEE Advanced'
+                    : isNeet
+                    ? 'NEET UG'
+                    : isBitsat
+                    ? 'BITSAT'
+                    : 'JEE Main';
+
+                  const manifestEntry = officialManifestMap.get(paperItem.id);
+                  const convertedMatch = findConvertedTestForShift(paperItem);
+                  const genuineSampleQs = getGenuineShiftQuestions(paperItem);
+                  const importPattern: ConvertedPaperPattern = isAdv
+                    ? 'JEE Advanced +4/-2 Partial'
+                    : isNeet
+                    ? 'NEET +4/-1'
+                    : 'JEE Main +4/-1';
+                  const isLaunching = launchingPaperId === paperItem.id;
+
+                  return (
+                    <div
+                      key={paperItem.id}
+                      className="p-4 sm:px-6 flex flex-wrap items-center justify-between gap-4 hover:bg-[#F8FAFF] dark:hover:bg-[#1E293B]/60 transition-colors"
+                    >
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase tracking-wide border ${
+                              isAdv
+                                ? 'bg-[#7C3AED]/10 border-[#7C3AED]/25 text-[#7C3AED] dark:text-[#A78BFA]'
+                                : isNeet
+                                ? 'bg-[#00A86B]/10 border-[#00A86B]/25 text-[#00A86B]'
+                                : isBitsat
+                                ? 'bg-rose-500/10 border-rose-500/20 text-rose-700 dark:text-rose-400'
+                                : 'bg-[#2563EB]/10 border-[#2563EB]/25 text-[#2563EB] dark:text-[#60A5FA]'
+                            }`}
+                          >
+                            {paperTrack}
+                          </span>
+                          <span className="text-sm font-semibold text-[#0F172A] dark:text-[#F8FAFC]">
+                            {paperItem.paper}
+                          </span>
+
+                          {manifestEntry ? (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 tabular-nums">
+                              Verified Official Paper · {manifestEntry.questionCount} Qs
+                            </span>
+                          ) : convertedMatch ? (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 tabular-nums">
+                              Converted Official PDF · {convertedMatch.questions.length} Qs
+                            </span>
+                          ) : genuineSampleQs.length > 0 ? (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-amber-500/10 border border-amber-500/25 text-amber-800 dark:text-amber-300 tabular-nums">
+                              Reconstructed Sample · {genuineSampleQs.length} Qs
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-md text-[10px] font-medium bg-[#F1F5F9] dark:bg-[#1E293B] border border-[#E2E8F0] dark:border-white/[0.08] text-[#64748B] dark:text-[#94A3B8]">
+                              PDF Required · Upload NTA PDF
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-[#64748B] dark:text-[#94A3B8] flex flex-wrap items-center gap-2 sm:gap-3 tabular-nums">
+                          <span>{paperItem.year}</span>
+                          <span>·</span>
+                          <span>{paperItem.session}</span>
+                          <span>·</span>
+                          <span>{paperItem.shift} ({paperItem.slotTiming})</span>
+                          <span>·</span>
+                          <span>{paperItem.markingPattern}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {manifestEntry ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isLaunching}
+                              onClick={() => void handleLaunchManifestOfficialPaper(paperItem, 'instant')}
+                              className="px-3 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer transition-colors"
+                            >
+                              Instant Solver
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isLaunching}
+                              onClick={() => void handleLaunchManifestOfficialPaper(paperItem, 'cbt')}
+                              className="px-3.5 py-2 rounded-lg bg-[#00A86B] hover:bg-[#059669] text-white text-xs font-semibold cursor-pointer transition-colors"
+                            >
+                              {isLaunching ? 'Loading PDF Pack...' : `Launch Official CBT (${manifestEntry.questionCount} Qs) →`}
+                            </button>
+                          </>
+                        ) : convertedMatch && onLaunchConvertedTest ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenInstantPractice(paperItem.paper, convertedMatch.questions)
+                              }
+                              className="px-3 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer transition-colors"
+                            >
+                              Instant Solver
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onLaunchConvertedTest(convertedMatch)}
+                              className="px-3.5 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer transition-colors"
+                            >
+                              Launch Official CBT ({convertedMatch.questions.length} Qs) →
+                            </button>
+                          </>
+                        ) : genuineSampleQs.length > 0 ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenInstantPractice(paperItem.paper, genuineSampleQs)
+                              }
+                              className="px-3 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-xs font-semibold text-[#0F172A] dark:text-[#F8FAFC] cursor-pointer transition-colors"
+                            >
+                              Instant Solver
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const numbered = genuineSampleQs.map((q, idx) => ({
+                                  ...q,
+                                  number: idx + 1,
+                                }));
+                                if (onLaunchPaperCBT) {
+                                  onLaunchPaperCBT(paperItem.paper, paperTrack, numbered);
+                                } else {
+                                  onStartCBTMock(paperTrack);
+                                }
+                              }}
+                              className="px-3.5 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer transition-colors tabular-nums"
+                            >
+                              {isNeet || isBitsat
+                                ? `Launch CBT (${genuineSampleQs.length} Qs) →`
+                                : `Sample CBT (${genuineSampleQs.length} Qs) →`}
+                            </button>
+                            {onOpenConvertOfflineModal && !isNeet && !isBitsat && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenConvertOfflineModal({
+                                    initialTitle: paperItem.paper,
+                                    initialPattern: importPattern,
+                                  })
+                                }
+                                className="px-3 py-2 rounded-lg border border-[#00A86B]/30 bg-[#00A86B]/10 hover:bg-[#00A86B]/15 text-xs font-semibold text-[#00A86B] cursor-pointer transition-colors"
+                              >
+                                + Full NTA PDF
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            {onOpenConvertOfflineModal && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenConvertOfflineModal({
+                                    initialTitle: paperItem.paper,
+                                    initialPattern: importPattern,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer transition-colors"
+                              >
+                                <Camera className="w-3.5 h-3.5" />
+                                <span>Import Official NTA PDF → CBT</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onStartCBTMock(paperTrack)}
+                              className="px-3 py-2 rounded-lg border border-[#E2E8F0] dark:border-white/[0.1] bg-white dark:bg-[#1E293B] hover:bg-[#F1F5F9] dark:hover:bg-[#283548] text-xs font-semibold text-[#475569] dark:text-[#CBD5E1] cursor-pointer transition-colors"
+                            >
+                              75-Q Blueprint CBT
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2474,9 +2774,28 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
                       >
                         {q.difficultyBucket || 'Must-Do'}
                       </span>
-                      <span className="px-2 py-0.5 rounded-md bg-[#F8FAFF] dark:bg-[#1E293B] text-[#64748B] dark:text-[#94A3B8] text-[10px]">
-                        {q.provenanceType || 'RECONSTRUCTED_WITH_SOURCE'}
-                      </span>
+                      {(() => {
+                        const prov = q.provenanceType || 'RECONSTRUCTED_WITH_SOURCE';
+                        const isOfficial = prov === 'VERIFIED_OFFICIAL_PYQ';
+                        const isOrig = prov === 'LEARNMATE_ORIGINAL';
+                        return (
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                              isOfficial
+                                ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-300'
+                                : isOrig
+                                ? 'bg-[#2563EB]/10 border-[#2563EB]/25 text-[#2563EB] dark:text-[#60A5FA]'
+                                : 'bg-amber-500/10 border-amber-500/25 text-amber-800 dark:text-amber-300'
+                            }`}
+                          >
+                            {isOfficial
+                              ? 'Verified Official PYQ'
+                              : isOrig
+                              ? 'LearnMate Original'
+                              : 'Reconstructed Sample'}
+                          </span>
+                        );
+                      })()}
                     </div>
                     <div className="flex items-center gap-3">
                       <span className="text-xs tabular-nums font-medium text-[#64748B] dark:text-[#94A3B8]">
@@ -2915,7 +3234,7 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
             {onOpenConvertOfflineModal && (
               <button
                 type="button"
-                onClick={onOpenConvertOfflineModal}
+                onClick={() => onOpenConvertOfflineModal()}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -2935,7 +3254,7 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
               {onOpenConvertOfflineModal && (
                 <button
                   type="button"
-                  onClick={onOpenConvertOfflineModal}
+                  onClick={() => onOpenConvertOfflineModal()}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg btn-brand text-xs font-semibold cursor-pointer"
                 >
                   <Camera className="w-3.5 h-3.5" />

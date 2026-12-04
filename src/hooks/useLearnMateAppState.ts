@@ -41,8 +41,13 @@ import {
   generateMaterialStudyBundle,
 } from '../data/jeeInitialContent';
 import {
+  AiSynthesizedNotesPayloadClient,
+  applyAiSynthesizedNotesToBundle,
+} from '../services/studyBundleBuilder';
+import {
   CBTMockSummary,
   CBTQuestion,
+  ConvertedPaperPattern,
   ConvertedTestRecord,
   SM2FlashcardItem,
   ErrorRootCauseTag,
@@ -69,6 +74,7 @@ import {
   syncConvertedTestToFirestore,
   syncRevisionStateToFirestore,
   syncStudyOriginalToCloud,
+  synthesizeNotesOnServer,
 } from '../services/workspaceService';
 import { runOneTimeTenantMigration } from '../services/migrationService';
 import {
@@ -212,6 +218,10 @@ export function useLearnMateAppState() {
   const [sm2Cards, setSm2Cards] = useState<SM2FlashcardItem[]>([]);
   const [customTestModalOpen, setCustomTestModalOpen] = useState<boolean>(false);
   const [offlinePaperModalOpen, setOfflinePaperModalOpen] = useState<boolean>(false);
+  const [offlinePaperPrefill, setOfflinePaperPrefill] = useState<{
+    initialTitle?: string;
+    initialPattern?: ConvertedPaperPattern;
+  } | null>(null);
   const [convertedTests, setConvertedTests] = useState<ConvertedTestRecord[]>([]);
   const [customCbtConfig, setCustomCbtConfig] = useState<{
     questions: CBTQuestion[];
@@ -1405,13 +1415,14 @@ export function useLearnMateAppState() {
     originalFile?: File;
     pageCount?: number;
     extractionQuality?: MaterialStudyBundle['extractionQuality'];
+    synthesizedNotes?: AiSynthesizedNotesPayloadClient;
   }) => {
     const owner = currentUser;
     if (!owner || materialOwner.current !== owner.uid) {
       throw new Error('Open a study workspace before saving material.');
     }
     const newId = `mat-${crypto.randomUUID()}`;
-    const bundle = generateMaterialStudyBundle({
+    const baseBundle = generateMaterialStudyBundle({
       materialId: newId,
       title: newMat.title,
       subject: newMat.subject,
@@ -1421,6 +1432,10 @@ export function useLearnMateAppState() {
       originalFileUrl: newMat.originalFileUrl || newMat.sourceRef,
       originalMimeType: newMat.originalMimeType,
     });
+
+    const bundle = newMat.synthesizedNotes
+      ? applyAiSynthesizedNotesToBundle(baseBundle, newMat.synthesizedNotes)
+      : baseBundle;
 
     if (newMat.extractionQuality) bundle.extractionQuality = newMat.extractionQuality;
 
@@ -1453,8 +1468,39 @@ export function useLearnMateAppState() {
     setXp((x) => x + 25);
     if (streakDays === 0) setStreakDays(1);
     showToast(
-      `Saved "${newMat.title}" (${localItem.pageCount} page${localItem.pageCount === 1 ? '' : 's'})`
+      bundle.synthesizedByAi
+        ? `Saved "${newMat.title}" (${bundle.pages.length} structured modules + 1-Page Quick Sheet)`
+        : `Saved "${newMat.title}" (${localItem.pageCount} page${localItem.pageCount === 1 ? '' : 's'})`
     );
+
+    if (!bundle.synthesizedByAi && newMat.contentSummary.trim().length >= 80) {
+      void synthesizeNotesOnServer({
+        title: newMat.title,
+        subject: newMat.subject,
+        chapter: newMat.chapter,
+        sourceType: newMat.sourceType,
+        rawText: newMat.contentSummary,
+      })
+        .then(async (synthRes) => {
+          if (
+            materialOwner.current !== owner.uid ||
+            !synthRes.ok ||
+            !Array.isArray((synthRes.data as any)?.pages)
+          ) {
+            return;
+          }
+          const upgraded = applyAiSynthesizedNotesToBundle(
+            bundle,
+            synthRes.data as AiSynthesizedNotesPayloadClient
+          );
+          if (!upgraded.synthesizedByAi) return;
+          await saveStudyMaterialOnDevice(owner.uid, storedItem, upgraded).catch(() => {});
+          if (materialOwner.current !== owner.uid) return;
+          setMaterialBundles((prev) => ({ ...prev, [newId]: upgraded }));
+          showToast(`Structured Full Notes & 1-Page Quick Sheet ready for "${newMat.title}"!`);
+        })
+        .catch(() => {});
+    }
 
     if (isLocalOrDemoUid(owner.uid) || !isFirebaseConfigured || !db) return;
     void (async () => {
@@ -1829,6 +1875,8 @@ export function useLearnMateAppState() {
     setCustomTestModalOpen,
     offlinePaperModalOpen,
     setOfflinePaperModalOpen,
+    offlinePaperPrefill,
+    setOfflinePaperPrefill,
     convertedTests,
     customCbtConfig,
     setCustomCbtConfig,

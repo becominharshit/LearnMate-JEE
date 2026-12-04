@@ -69,8 +69,10 @@ import {
   extractScannedPdfPagesViaOcr,
   apiFetchWithAuth,
   ingestYouTubeOnServer,
+  pollIngestionJobOnServer,
   verifySinglePyqAnswerOnServer,
 } from '../services/workspaceService';
+import { AiSynthesizedNotesPayloadClient } from '../services/studyBundleBuilder';
 import { apiUrl, wsUrl } from '../config/apiConfig';
 import {
   getDaysToJeeMain2027Session1,
@@ -115,6 +117,7 @@ interface AddMaterialModalProps {
     originalFile?: File;
     pageCount?: number;
     extractionQuality?: 'full' | 'partial' | 'needs_ocr' | 'unavailable';
+    synthesizedNotes?: AiSynthesizedNotesPayloadClient;
   }) => Promise<void>;
 }
 
@@ -131,6 +134,7 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
   const [youtubeUrl, setYoutubeUrl] = useState('');
   const [lectureDurationHours, setLectureDurationHours] = useState<number>(3);
   const [transcriptOrOutline, setTranscriptOrOutline] = useState('');
+  const [showAdvancedTranscript, setShowAdvancedTranscript] = useState(false);
   const [titleInput, setTitleInput] = useState('');
   const [pastedText, setPastedText] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
@@ -146,6 +150,7 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
     setErrorText(null);
     setAnalyzing(false);
     setStatusMessage('');
+    setShowAdvancedTranscript(false);
     return () => {
       importRequest.current?.abort();
       importRequest.current = null;
@@ -164,94 +169,128 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
 
   const handleAnalyzeYouTube = async () => {
     if (!youtubeUrl.trim() && !transcriptOrOutline.trim()) {
-      setErrorText('Please enter a YouTube lecture URL or paste a lecture transcript/outline.');
+      setErrorText('Please paste a YouTube lecture link to generate notes.');
       return;
     }
     if (importRequest.current || analyzing) return;
     const controller = new AbortController();
     importRequest.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 165_000);
     setErrorText(null);
     setAnalyzing(true);
     setStatusMessage(
-      'Validating YouTube video ID and verifying authorized captions or pasted transcript...'
+      'Starting automated transcript extraction from YouTube link...'
     );
     try {
-      const ingestPromise = ingestYouTubeOnServer({
+      const startRes = await ingestYouTubeOnServer({
         url: youtubeUrl.trim(),
         transcriptText: transcriptOrOutline.trim(),
         title: titleInput.trim() || undefined,
+        async: true,
       });
-      const abortPromise = new Promise<never>((_resolve, reject) => {
-        if (controller.signal.aborted) {
-          reject(new Error('YouTube extraction timed out after 35s. Please paste the lecture transcript or retry.'));
-          return;
-        }
-        controller.signal.addEventListener(
-          'abort',
-          () =>
-            reject(
-              new Error(
-                'YouTube extraction timed out or was cancelled. Paste a transcript/outline or click Retry.'
-              )
-            ),
-          { once: true }
-        );
-      });
-      const ingestRes = await Promise.race([ingestPromise, abortPromise]);
 
-      if (!ingestRes.ok) {
-        const metaTitle = (ingestRes.data as any)?.metadata?.title
-          ? ` (${(ingestRes.data as any).metadata.title})`
+      if (!startRes.ok) {
+        const metaTitle = (startRes.data as any)?.metadata?.title
+          ? ` (${(startRes.data as any).metadata.title})`
           : '';
         setErrorText(
-          `[${ingestRes.error.errorCode}] ${ingestRes.error.message}${metaTitle}`
+          `[${startRes.error.errorCode}] ${startRes.error.message}${metaTitle}`
         );
+        setShowAdvancedTranscript(true);
         return;
       }
 
+      let resolvedPayload: Record<string, any> = (startRes.data as any) || {};
+
+      // Poll background job until transcript + AI note synthesis finish cleanly
+      if (resolvedPayload.jobId && resolvedPayload.status === 'QUEUED') {
+        const jobId = String(resolvedPayload.jobId);
+        const deadline = Date.now() + 150_000;
+        let completedPayload: Record<string, any> | null = null;
+
+        while (Date.now() < deadline) {
+          controller.signal.throwIfAborted();
+          await new Promise((r) => setTimeout(r, 1800));
+          controller.signal.throwIfAborted();
+
+          const poll = await pollIngestionJobOnServer(jobId, controller.signal);
+          if (!poll.ok) continue;
+          const job = poll.data?.job;
+          if (!job) continue;
+
+          if (job.stageMessage) {
+            setStatusMessage(`${job.stageMessage} (${job.progressPct || 0}%)`);
+          }
+
+          if (job.status === 'failed') {
+            const metaTitle = (job.result as any)?.metadata?.title
+              ? ` (${(job.result as any).metadata.title})`
+              : '';
+            setErrorText(
+              `[${job.errorCode || 'YOUTUBE_EXTRACTION_FAILED'}] ${
+                job.errorMessage || 'Could not extract lecture transcript.'
+              }${metaTitle}`
+            );
+            setShowAdvancedTranscript(true);
+            return;
+          }
+
+          if (job.status === 'completed' && job.result) {
+            completedPayload = job.result;
+            break;
+          }
+        }
+
+        if (!completedPayload) {
+          setErrorText(
+            'YouTube marathon extraction took longer than expected. Please click Retry or paste a transcript outline under Advanced.'
+          );
+          return;
+        }
+        resolvedPayload = completedPayload;
+      }
+
       const verifiedTranscript = String(
-        (ingestRes.data as any).transcriptText || transcriptOrOutline.trim()
+        resolvedPayload.transcriptText || transcriptOrOutline.trim()
       );
       const ytTitle =
         titleInput.trim() ||
-        String((ingestRes.data as any).metadata?.title || '').trim() ||
+        String(resolvedPayload.metadata?.title || '').trim() ||
         detectJeeSubjectAndChapter(verifiedTranscript, titleInput).chapter;
 
-      setStatusMessage(
-        `Structuring verified transcript into chapter notes, formulas & mind map (${lectureDurationHours}h lecture)...`
-      );
+      let synthesizedNotes = resolvedPayload.synthesizedNotes as
+        | AiSynthesizedNotesPayloadClient
+        | undefined;
 
-      const initialDetection = detectJeeSubjectAndChapter(
+      const finalDetection = detectJeeSubjectAndChapter(
         `${youtubeUrl} ${verifiedTranscript}`,
         ytTitle
       );
 
-      let extractedAiText = '';
-      if (verifiedTranscript.length >= 20 && !controller.signal.aborted) {
-        const aiRes = await apiFetchWithAuth<{ text?: string }>(
-          '/api/ai/analyze',
+      // If the async backend returned transcript without pre-synthesized notes, request AI structure here
+      if (!synthesizedNotes && verifiedTranscript.length >= 40 && !controller.signal.aborted) {
+        setStatusMessage(
+          `Structuring Full Notes & 1-Page Quick Sheet (${lectureDurationHours}h lecture)...`
+        );
+        const synthRes = await apiFetchWithAuth<AiSynthesizedNotesPayloadClient>(
+          '/api/ai/synthesize-notes',
           {
-            youtubeUrl: youtubeUrl.trim() || undefined,
-            lectureDurationHours,
-            transcriptOrOutline: verifiedTranscript.slice(0, 12000),
+            title: ytTitle,
+            subject: finalDetection.subject,
+            chapter: finalDetection.chapter,
             sourceType: 'youtube',
-            prompt: `Structure these verified lecture transcript segments for "${initialDetection.chapter}" into chapter notes, derivations, and equations without inventing external facts.`,
+            rawText: verifiedTranscript,
+            chapters: resolvedPayload.chapters,
           },
           'POST',
-          { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]) }
+          { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) }
         );
-        if (aiRes.ok && aiRes.data.text) {
-          extractedAiText = aiRes.data.text;
+        if (synthRes.ok && Array.isArray(synthRes.data?.pages) && synthRes.data.pages.length > 0) {
+          synthesizedNotes = synthRes.data;
         }
       }
 
       controller.signal.throwIfAborted();
-
-      const finalDetection = detectJeeSubjectAndChapter(
-        `${youtubeUrl} ${verifiedTranscript} ${extractedAiText}`,
-        ytTitle
-      );
 
       await onAddMaterial({
         title: ytTitle,
@@ -261,16 +300,17 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
         sourceRef: youtubeUrl.trim() || `YouTube Transcript`,
         originalFileUrl: youtubeUrl.trim() || undefined,
         originalMimeType: 'video/youtube',
-        contentSummary: extractedAiText
-          ? `${verifiedTranscript}\n\n---\n### Structured Lecture Synthesis\n${extractedAiText}`
-          : verifiedTranscript,
+        contentSummary: verifiedTranscript,
+        synthesizedNotes,
       });
       setYoutubeUrl('');
       setTranscriptOrOutline('');
       setTitleInput('');
+      setShowAdvancedTranscript(false);
       onClose();
     } catch (err: any) {
       setErrorText(err?.message || 'Failed to ingest YouTube lecture.');
+      setShowAdvancedTranscript(true);
     } finally {
       window.clearTimeout(timeoutId);
       if (importRequest.current === controller) {
@@ -608,6 +648,10 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
               </button>
             </div>
 
+            <p className="text-[11px] text-[#475569] dark:text-[#94A3B8]">
+              Just paste any YouTube lecture or 12h marathon link — LearnMate automatically extracts the transcript, chapters, structured Full Notes, and a 1-page Quick Revision Sheet.
+            </p>
+
             {/* Lecture Duration Selector up to 12 Hours */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="text-zinc-500 dark:text-zinc-400 font-medium flex items-center gap-1.5">
@@ -637,13 +681,29 @@ export const AddMaterialModal: React.FC<AddMaterialModalProps> = ({
               </div>
             </div>
 
-            <textarea
-              rows={3}
-              value={transcriptOrOutline}
-              onChange={(e) => setTranscriptOrOutline(e.target.value)}
-              placeholder="Optional: Paste lecture chapters, timestamps, or key topics covered..."
-              className="w-full p-3 rounded-xl border border-[#E2E8F0] dark:border-white/[0.1] bg-[#F8FAFF] dark:bg-[#1E293B] text-xs text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:border-[#2563EB]"
-            />
+            <div className="pt-1">
+              <button
+                type="button"
+                aria-expanded={showAdvancedTranscript}
+                onClick={() => setShowAdvancedTranscript((v) => !v)}
+                className="text-[11px] font-semibold text-[#475569] dark:text-[#94A3B8] hover:text-[#2563EB] dark:hover:text-[#60A5FA] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span>
+                  {showAdvancedTranscript
+                    ? 'Hide Advanced manual transcript / timestamps'
+                    : 'Advanced: Paste transcript or chapter timestamps (optional)'}
+                </span>
+              </button>
+              {showAdvancedTranscript && (
+                <textarea
+                  rows={3}
+                  value={transcriptOrOutline}
+                  onChange={(e) => setTranscriptOrOutline(e.target.value)}
+                  placeholder="Optional fallback: paste WebVTT/SRT captions or timestamped chapter outline..."
+                  className="mt-2 w-full p-3 rounded-xl border border-[#E2E8F0] dark:border-white/[0.1] bg-[#F8FAFF] dark:bg-[#1E293B] text-xs text-[#0F172A] dark:text-[#F8FAFC] focus:outline-none focus:border-[#2563EB]"
+                />
+              )}
+            </div>
           </div>
         )}
 

@@ -1,7 +1,108 @@
 import { apiFetch } from '../config/apiConfig';
-import { CBTQuestion } from '../utils/jeeEngine';
+import { CBTQuestion, ExamTrack } from '../utils/jeeEngine';
 
 const packCache = new Map<string, Promise<CBTQuestion[]>>();
+
+export interface OfficialPaperManifestItem {
+  packId: string;
+  paperId: string;
+  title: string;
+  examType: 'JEE Main' | 'JEE Advanced';
+  year: number;
+  session: string;
+  shift: string;
+  examDate?: string;
+  questionCount: number;
+  verifiedCount: number;
+  needsReviewCount: number;
+  provenanceType: 'VERIFIED_OFFICIAL_PYQ' | 'RECONSTRUCTED_WITH_SOURCE';
+  officialSourceUrl?: string;
+  ingestedAtIso: string;
+}
+
+export async function fetchOfficialPapersManifest(): Promise<OfficialPaperManifestItem[]> {
+  try {
+    const resp = await apiFetch('/api/pyq/manifest');
+    if (resp.ok) {
+      const data = (await resp.json()) as { papers?: OfficialPaperManifestItem[] };
+      if (Array.isArray(data?.papers)) return data.papers;
+    }
+  } catch {
+    // Fallback to static manifest JSON served from public/pyq-packs
+  }
+  try {
+    const staticResp = await fetch('/pyq-packs/official-papers-manifest.json');
+    if (staticResp.ok) {
+      const data = (await staticResp.json()) as { papers?: OfficialPaperManifestItem[] };
+      if (Array.isArray(data?.papers)) return data.papers;
+    }
+  } catch {
+    // No manifest found
+  }
+  return [];
+}
+
+export async function fetchOfficialShiftPack(
+  packId: string,
+  examType: ExamTrack = 'JEE Main'
+): Promise<CBTQuestion[]> {
+  const safeId = String(packId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!safeId) return [];
+  try {
+    let data: any = null;
+    const resp = await apiFetch(`/api/pyq/packs/${encodeURIComponent(safeId)}`);
+    if (resp.ok) {
+      data = await resp.json();
+    } else {
+      const staticResp = await fetch(`/pyq-packs/${encodeURIComponent(safeId)}.json`);
+      if (staticResp.ok) {
+        data = await staticResp.json();
+      }
+    }
+    const list = Array.isArray(data?.questions) ? data.questions : [];
+    return list.map((q: any, idx: number) => ({
+      id: String(q.id),
+      number: Number(q.questionNumber || q.number || idx + 1),
+      subject: q.subject || 'Physics',
+      subTrackLabel: q.subTrackLabel,
+      section: q.section || 'Section A',
+      chapter: q.chapter || q.canonicalChapter || 'General',
+      stem: q.stem || '',
+      options: Array.isArray(q.options) ? q.options : [],
+      correctIndex: -1,
+      explanation: '',
+      examType: q.examType || examType,
+      examVersion: q.examVersion,
+      advancedFormat:
+        q.questionType === 'MULTI_MCQ'
+          ? 'multiple'
+          : q.questionType === 'MATRIX_MATCH'
+          ? 'matrix'
+          : q.questionType === 'PARAGRAPH'
+          ? 'paragraph'
+          : q.questionType === 'NUMERICAL'
+          ? 'numerical'
+          : q.advancedFormat,
+      matrixListI: q.matrixRows || q.matrixListI,
+      matrixListII: q.matrixCols || q.matrixListII,
+      paragraphContext: q.paragraphPassage || q.paragraphContext,
+      difficultyBucket:
+        q.difficulty === 'Easy'
+          ? 'Beginner'
+          : q.difficulty === 'Tough'
+          ? 'Advanced Climb'
+          : 'Must-Do',
+      pyqTag: q.shift || `${q.year || ''} ${examType}`.trim(),
+      provenanceType: q.provenanceType || 'VERIFIED_OFFICIAL_PYQ',
+      verificationStatus: q.verificationStatus,
+      hasDiagramReference: Boolean(q.hasDiagramReference),
+      sourceUrl: q.sourceUrl,
+      answerKeyVersion: q.answerKeyVersion,
+    }));
+  } catch {
+    return [];
+  }
+}
 
 export async function fetchStrippedPyqPack(
   packId:

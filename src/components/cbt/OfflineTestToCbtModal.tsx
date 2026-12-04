@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -37,6 +37,8 @@ import {
 
 export interface OfflineTestToCbtModalProps {
   isOpen: boolean;
+  initialTitle?: string;
+  initialPattern?: ConvertedPaperPattern;
   onClose: () => void;
   onSaveConvertedTest: (record: ConvertedTestRecord) => Promise<void> | void;
   onSaveAndStartCbt: (record: ConvertedTestRecord) => Promise<void> | void;
@@ -137,14 +139,24 @@ async function compressImageFileForPaper(
 
 export const OfflineTestToCbtModal: React.FC<OfflineTestToCbtModalProps> = ({
   isOpen,
+  initialTitle,
+  initialPattern,
   onClose,
   onSaveConvertedTest,
   onSaveAndStartCbt,
 }) => {
   const [inputMode, setInputMode] = useState<'pdf' | 'photos'>('pdf');
-  const [testTitle, setTestTitle] = useState<string>('');
-  const [pattern, setPattern] = useState<ConvertedPaperPattern>('JEE Main +4/-1');
+  const [testTitle, setTestTitle] = useState<string>(initialTitle || '');
+  const [pattern, setPattern] = useState<ConvertedPaperPattern>(
+    initialPattern || 'JEE Main +4/-1'
+  );
   const [durationMinutes, setDurationMinutes] = useState<number>(180);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (initialTitle) setTestTitle(initialTitle);
+    if (initialPattern) setPattern(initialPattern);
+  }, [isOpen, initialTitle, initialPattern]);
 
   // PDF input state
   const [pdfFile, setPdfFile] = useState<File | null>(null);

@@ -3,9 +3,30 @@ import type {
   MaterialStudyBundle,
   MindMapNodeItem,
   NotePageData,
+  QuickNotesData,
   StickyNoteData,
 } from '../data/jeeInitialContent';
 import type { CBTQuestion } from '../utils/jeeEngine';
+
+export interface AiSynthesizedModuleClient {
+  title: string;
+  timestampRange?: string;
+  coreConcept: string;
+  formulas: string[];
+  keyPoints: string[];
+  workedExample?: {
+    problem: string;
+    solution: string;
+  };
+  jeeTraps: string[];
+}
+
+export interface AiSynthesizedNotesPayloadClient {
+  pages: AiSynthesizedModuleClient[];
+  quickRevisionSheet: QuickNotesData;
+  modelUsed?: string;
+  generatedAtIso?: string;
+}
 
 export type ContentProvenance = 'source_extracted' | 'ai_supplemented' | 'user_edited';
 export type ExtractionQuality = 'full' | 'partial' | 'needs_ocr' | 'unavailable';
@@ -250,39 +271,50 @@ export function buildQuickNotesForPage(params: {
     uniqueFormulas.length > 0
       ? uniqueFormulas
       : [
-          summaryEnglish || `Review the core relation highlighted on Page ${pageNumber} of ${chapter}.`,
+          summaryEnglish || `Core relation highlighted on Page ${pageNumber} (${chapter}).`,
         ];
 
-  const candidatePrinciples = sentences.slice(0, 7).map((s) => boldKeyTermInSentence(s));
-  const fallbackPrinciples = [
-    `**Core Focus (${chapter})**: Anchor every problem around the primary conservation or governing law stated on Page ${pageNumber}.`,
-    `**Variable & Sign Discipline**: Lock coordinate axes or thermodynamic sign conventions before substituting values.`,
-    `**Dimension Check**: Verify both sides match in SI units ($\\text{kg}$, $\\text{m}$, $\\text{s}$, $\\text{J}$, $\\text{K}$) prior to final evaluation.`,
-    `**Domain & Validity**: Check boundary assumptions (ideal/frictionless/small-angle/reversible) stated in the source.`,
-    `**Exam Speed Tip**: Express ratios symbolically first so common factors cancel cleanly before numerical arithmetic.`,
+  const candidatePrinciples = sentences
+    .slice(0, 7)
+    .map((s) => safeMathTruncate(boldKeyTermInSentence(s), 160));
+  const compactSourceFallbacks = [
+    `**Primary Relation (${chapter})**: Anchor solving around the main equation stated on Page ${pageNumber}.`,
+    `**Coordinate & Sign Convention**: Fix positive direction and reference frame on your sketch first.`,
+    `**SI Units Check**: Convert all inputs to base SI before evaluating ratios in ${subject}.`,
+    `**Validity Boundary**: Confirm the approximation or regime conditions assumed on Page ${pageNumber}.`,
+    `**Symbolic Simplification**: Cancel shared parameters algebraically before substituting numbers.`,
   ];
   const keyPrinciples: string[] = [...candidatePrinciples];
-  for (const fb of fallbackPrinciples) {
+  for (const fb of compactSourceFallbacks) {
     if (keyPrinciples.length >= 5) break;
     keyPrinciples.push(fb);
   }
 
-  const specialCases = [
-    `**Limiting Regime Check**: Test behavior as governing parameters approach $0$ or $\\infty$ to eliminate wrong MCQ options fast.`,
-    `**Unit Conversion Guard**: Keep constants consistent ($\\text{cm} \\to \\text{m}$, $\\text{L}\\cdot\\text{atm} \\to \\text{J}$, $\\text{eV} \\to \\text{J}$).`,
-    `**Boundary Continuity (${subject})**: Confirm piecewise or initial-state constraints hold on Page ${pageNumber}.`,
-  ];
+  const specialCases = sentences
+    .filter((s) => /\b(if|when|only|except|limit|zero|max|min|special|case)\b/i.test(s))
+    .slice(0, 3)
+    .map((s) => safeMathTruncate(s, 150));
+  if (specialCases.length < 2) {
+    specialCases.push(
+      `Check zero/infinity asymptotic limits for **${chapter}** expressions on Page ${pageNumber}.`
+    );
+  }
+  if (specialCases.length < 2) {
+    specialCases.push(
+      `Verify piecewise boundary continuity across transitions in **${subject}**.`
+    );
+  }
 
   const topMistakes = [
-    `1. **Premature Numerical Substitution**: Substituting values too early hides symbolic cancellations in ${chapter}.`,
-    `2. **Sign & Vector Direction Errors**: Mixing clockwise/counter-clockwise or system/surroundings sign conventions.`,
-    `3. **Rounding Drift in Section B**: Rounding intermediate decimals before the final step (always retain 3+ sig figs mid-solution).`,
+    `1. Skipping domain or equilibrium validity conditions stated in ${chapter}.`,
+    `2. Mixing directional signs or initial-vs-final state indices.`,
+    `3. Premature rounding before completing the final symbolic step.`,
   ];
 
   return {
     formulasAndConstants,
     keyPrinciples: keyPrinciples.slice(0, 7),
-    specialCases,
+    specialCases: specialCases.slice(0, 4),
     topMistakes,
   };
 }
@@ -400,35 +432,34 @@ export function buildGroundedMaterialStudyBundle(params: {
           paragraphs: [
             sentences.length > 1
               ? `**Logical Progression**: ${boldKeyTermInSentence(sentences.slice(0, 2).join(' '))}`
-              : `**Stepwise Method**: Identify knowns from [${slice.citationId}], apply the conservation/governing law, and isolate the target variable symbolically before plugging numbers.`,
+              : `**Derivation Flow (${slice.citationId})**: ${boldKeyTermInSentence(firstSentence)}`,
           ],
-          bullets: [
-            '**Step 1 (Setup)**: Define reference frame / system boundaries and list given quantities in SI units.',
-            '**Step 2 (Relation)**: Link state variables using the governing law on Page ' + slice.pageNumber + '.',
-            '**Step 3 (Verify)**: Confirm limiting behavior and dimensional balance $[M^a L^b T^c]$.',
-          ],
+          bullets:
+            sentences.slice(1, 3).length > 0
+              ? sentences.slice(1, 3).map((s) => safeMathTruncate(s, 170))
+              : [`Anchor variables to [${slice.citationId}] before algebraic elimination.`],
         },
         {
           numberTitle: '4. Solved Example',
           tone: 'example',
           paragraphs: [
             pageFormulas.length > 0
-              ? `**Worked Check (${chapter})**: Apply ${pageFormulas[0].replace(/\$\$/g, '$')} directly to a standard Page ${slice.pageNumber} case—first convert all quantities to SI units, simplify symbolically so common factors cancel, and retain 3 significant figures.`
-              : `**Concept Application (${chapter})**: Using "${firstSentence.slice(0, 140)}", trace cause-to-effect by checking how doubling the primary input variable scales the output quantity.`,
+              ? `**Equation Application (${chapter})**: Solve using ${pageFormulas[0].replace(/\$\$/g, '$')} in base SI units (${subject}).`
+              : `**Concept Check (${chapter})**: Trace how changing the primary input affects the output in "${safeMathTruncate(firstSentence, 120)}".`,
           ],
           bullets: [
-            `**Check Step**: Cross-verify units and sign against [${slice.citationId}] before locking Section A/B answers.`,
+            `Cross-check dimensional balance against [${slice.citationId}].`,
           ],
         },
         {
           numberTitle: '5. Common JEE Traps',
           tone: 'trap',
           paragraphs: [
-            `*Exam Trap Warning*: Watch sign conventions, unit conversions ($\\text{cm} \\to \\text{m}$, $\\text{L}\\cdot\\text{atm} \\to \\text{J}$), and non-ideal boundary assumptions when solving ${chapter} questions from this page.`,
+            `*Watch Carefully (${chapter})*: Verify directional signs, units, and approximation limits stated on Page ${slice.pageNumber}.`,
           ],
           bullets: [
-            '*Unit Trap*: Mixing CGS/litre-atm values directly with SI constants without conversion.',
-            `*Boundary Trap*: Applying simplified steady/ideal formulas outside their valid ${chapter} regime.`,
+            `*Regime Limit*: Confirm the assumptions behind [${slice.citationId}] apply to the problem constraints.`,
+            `*Sign Convention*: Keep axis or system/surroundings signs consistent throughout.`,
           ],
         },
       ],
@@ -529,6 +560,15 @@ export function buildGroundedMaterialStudyBundle(params: {
     provenanceType: q.provenanceType || 'LEARNMATE_ORIGINAL',
   }));
 
+  const chapterQuickNotes = buildQuickNotesForPage({
+    pageNumber: 1,
+    chapter,
+    subject,
+    rawPageText: cleanText.slice(0, 3500),
+    formulas: allExtractedFormulas,
+    summaryEnglish: pages[0]?.aiTutorSummary.english || `${chapter} core concepts & formulas`,
+  });
+
   return {
     materialId,
     title,
@@ -539,6 +579,8 @@ export function buildGroundedMaterialStudyBundle(params: {
     originalMimeType,
     rawText: cleanText,
     pages,
+    chapterQuickNotes,
+    synthesizedByAi: false,
     mindMapNodes,
     stickyNotes,
     formulas,
@@ -546,5 +588,151 @@ export function buildGroundedMaterialStudyBundle(params: {
     provenance: 'source_extracted',
     extractionQuality,
     contentHash,
+  };
+}
+
+/**
+ * Upgrades a MaterialStudyBundle with Gemini-structured topic modules (Full Notes)
+ * and a concise 1-page Quick Revision Sheet without overwriting the original source rawText.
+ */
+export function applyAiSynthesizedNotesToBundle(
+  bundle: MaterialStudyBundle,
+  synthesized: AiSynthesizedNotesPayloadClient
+): MaterialStudyBundle {
+  if (!synthesized || !Array.isArray(synthesized.pages) || synthesized.pages.length === 0) {
+    return bundle;
+  }
+
+  const structuredPages: NotePageData[] = synthesized.pages.map((mod, idx) => {
+    const sections: NotePageData['sections'] = [
+      {
+        numberTitle: '1. Core Concept & Highlights',
+        tone: 'concept',
+        paragraphs: [mod.coreConcept],
+        bullets: mod.keyPoints.length > 0 ? mod.keyPoints : undefined,
+      },
+    ];
+
+    if (mod.formulas.length > 0) {
+      sections.push({
+        numberTitle: '2. Key Formulas & Equations',
+        tone: 'formula',
+        formulas: mod.formulas,
+      });
+    }
+
+    if (mod.workedExample && mod.workedExample.problem && mod.workedExample.solution) {
+      sections.push({
+        numberTitle: '3. Worked JEE Example',
+        tone: 'example',
+        paragraphs: [
+          `**Problem:** ${mod.workedExample.problem}`,
+          `**Solution:** ${mod.workedExample.solution}`,
+        ],
+      });
+    }
+
+    if (mod.jeeTraps.length > 0) {
+      sections.push({
+        numberTitle: '4. Chapter Exam Traps',
+        tone: 'trap',
+        bullets: mod.jeeTraps,
+      });
+    }
+
+    return {
+      pageNumber: idx + 1,
+      heading: mod.title,
+      timestampRange: mod.timestampRange,
+      sections,
+      quickNotes: synthesized.quickRevisionSheet,
+      aiTutorSummary: {
+        english: mod.coreConcept,
+        hinglish: `${mod.title}: ${mod.coreConcept}`,
+      },
+    };
+  });
+
+  const formulaStrings = Array.from(
+    new Set([
+      ...synthesized.quickRevisionSheet.formulasAndConstants,
+      ...synthesized.pages.flatMap((p) => p.formulas),
+    ])
+  ).slice(0, 24);
+
+  const upgradedFormulas: FormulaCardEntry[] =
+    formulaStrings.length > 0
+      ? formulaStrings.map((f, idx) => ({
+          id: `${bundle.materialId}-ai-fb-${idx + 1}`,
+          subject: bundle.subject,
+          chapter: bundle.chapter,
+          title: `${bundle.chapter} — Formula #${idx + 1}`,
+          formula: f.includes('$') ? f : `$$${f}$$`,
+          variables: `Synthesized from "${bundle.title}"`,
+          units: 'SI / Standard JEE Units',
+          notes: `AI-structured from ${bundle.sourceType.toUpperCase()}`,
+        }))
+      : bundle.formulas;
+
+  const upgradedMindMap: MindMapNodeItem[] = structuredPages.slice(0, 6).map((pg, idx) => {
+    const firstFormula = synthesized.pages[idx]?.formulas?.[0] || '';
+    const firstTrap = synthesized.pages[idx]?.jeeTraps?.[0] || 'Check boundary assumptions.';
+    return {
+      id: `${bundle.materialId}-ai-node-${idx + 1}`,
+      title: pg.heading,
+      subtitle: pg.timestampRange ? `${pg.timestampRange} · Module ${idx + 1}` : `Module ${idx + 1}`,
+      colorClass:
+        idx % 3 === 0
+          ? 'bg-[#F1F5F9] dark:bg-[#1E293B]'
+          : idx % 3 === 1
+          ? 'bg-emerald-500/10 dark:bg-[#111827]'
+          : 'bg-amber-500/10 dark:bg-[#111827]',
+      borderClass:
+        idx % 3 === 0
+          ? 'border-zinc-300 dark:border-white/[0.12]'
+          : idx % 3 === 1
+          ? 'border-emerald-500/30 dark:border-emerald-500/30'
+          : 'border-amber-500/30 dark:border-amber-500/30',
+      pageRef: pg.timestampRange || `Module ${pg.pageNumber}`,
+      badgeType: idx === 0 ? 'High Weightage' : firstFormula ? 'Formula' : 'Exception Trap',
+      formulaLatex: firstFormula ? firstFormula.replace(/\$\$/g, '$') : undefined,
+      definition: safeMathTruncate(pg.aiTutorSummary.english, 200),
+      example: synthesized.pages[idx]?.workedExample?.problem
+        ? safeMathTruncate(synthesized.pages[idx].workedExample!.problem, 180)
+        : safeMathTruncate(synthesized.pages[idx]?.keyPoints?.[0] || pg.aiTutorSummary.english, 160),
+      commonTrap: firstTrap,
+      subNodes: synthesized.pages[idx]?.keyPoints?.slice(0, 3).map((kp, kIdx) => ({
+        id: `${bundle.materialId}-ai-sub-${idx + 1}-${kIdx + 1}`,
+        label: `Key Point ${kIdx + 1}`,
+        microNote: safeMathTruncate(kp, 130),
+      })),
+    };
+  });
+
+  const upgradedStickies: StickyNoteData[] = [
+    ...synthesized.quickRevisionSheet.topMistakes.slice(0, 3).map((trap, idx) => ({
+      id: `${bundle.materialId}-ai-trap-${idx + 1}`,
+      title: `${bundle.chapter} — Trap #${idx + 1}`,
+      body: trap,
+      subject: bundle.subject,
+      color: (idx === 0 ? 'rose' : 'amber') as 'rose' | 'amber',
+    })),
+    ...synthesized.quickRevisionSheet.specialCases.slice(0, 2).map((sc, idx) => ({
+      id: `${bundle.materialId}-ai-case-${idx + 1}`,
+      title: `${bundle.chapter} — Edge Case`,
+      body: sc,
+      subject: bundle.subject,
+      color: 'emerald' as const,
+    })),
+  ];
+
+  return {
+    ...bundle,
+    pages: structuredPages,
+    chapterQuickNotes: synthesized.quickRevisionSheet,
+    synthesizedByAi: true,
+    formulas: upgradedFormulas,
+    mindMapNodes: upgradedMindMap.length > 0 ? upgradedMindMap : bundle.mindMapNodes,
+    stickyNotes: upgradedStickies.length > 0 ? upgradedStickies : bundle.stickyNotes,
   };
 }

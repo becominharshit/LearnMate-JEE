@@ -39,6 +39,7 @@ export interface IngestionJobRecord {
   jobType: IngestionJobType;
   status: IngestionJobStatus;
   progressPct: number;
+  stageMessage?: string;
   sourceLabel: string;
   materialId?: string;
   pageCount?: number;
@@ -46,6 +47,7 @@ export interface IngestionJobRecord {
   deduplicated?: boolean;
   errorCode?: string;
   errorMessage?: string;
+  result?: Record<string, unknown>;
   createdAtIso: string;
   updatedAtIso: string;
   cancelled?: boolean;
@@ -180,6 +182,23 @@ export function createIngestionJob(params: {
   };
   jobStore.set(job.jobId, job);
   return { allowed: true, job };
+}
+
+export function updateIngestionJob(
+  jobId: string,
+  patch: Partial<IngestionJobRecord>
+): IngestionJobRecord | null {
+  const existing = jobStore.get(jobId);
+  if (!existing) return null;
+  const updated: IngestionJobRecord = {
+    ...existing,
+    ...patch,
+    jobId: existing.jobId,
+    uid: existing.uid,
+    updatedAtIso: new Date().toISOString(),
+  };
+  jobStore.set(jobId, updated);
+  return updated;
 }
 
 export function ingestMaterialSynchronously(params: {
@@ -652,6 +671,356 @@ export async function fetchAuthorizedYouTubeCaptions(
     if (!vttResp.ok) return [];
     const vttText = await vttResp.text();
     return parseSrtVttOrTimestampTranscript(vttText);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function formatSecondsToHms(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(totalSeconds) ? totalSeconds : 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function parseIso8601DurationSeconds(iso: string): number {
+  const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i.exec(String(iso || '').trim());
+  if (!m) return 0;
+  return (
+    Number(m[1] || 0) * 3600 +
+    Number(m[2] || 0) * 60 +
+    Number(m[3] || 0)
+  );
+}
+
+export interface YouTubeChapterCue {
+  timestampLabel: string;
+  seconds: number;
+  title: string;
+}
+
+/**
+ * Extracts clickable `[HH:MM:SS]` chapter timestamps from a YouTube video description
+ * (handles formats like `00:00 Intro`, `1:12:05 - CFT`, `[02:45:10] Isomerism`).
+ */
+export function extractChaptersFromYouTubeDescription(description: string): YouTubeChapterCue[] {
+  const lines = String(description || '').split(/\r?\n/);
+  const cues: YouTubeChapterCue[] = [];
+  const lineRe = /^\s*[\[(]?(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[\])]?\s*[-–—|:]?\s*(.+?)\s*$/;
+  const seenSec = new Set<number>();
+
+  for (const raw of lines) {
+    const m = lineRe.exec(raw);
+    if (!m) continue;
+    const hrs = m[1] !== undefined ? Number(m[1]) : 0;
+    const mins = Number(m[2]);
+    const secs = Number(m[3]);
+    if (mins >= 60 || secs >= 60 || hrs > 24) continue;
+    const totalSec = hrs * 3600 + mins * 60 + secs;
+    const title = m[4].replace(/\s+/g, ' ').trim();
+    if (!title || seenSec.has(totalSec)) continue;
+    seenSec.add(totalSec);
+    cues.push({
+      timestampLabel: formatSecondsToHms(totalSec),
+      seconds: totalSec,
+      title: title.slice(0, 140),
+    });
+  }
+
+  return cues.sort((a, b) => a.seconds - b.seconds);
+}
+
+/**
+ * Parses Supadata API transcript responses (`content` array of `{ text, offset, duration, lang }`
+ * where `offset` is in milliseconds, OR plain string `content`) into `[HH:MM:SS]` segments.
+ */
+export function parseSupadataTranscriptResponse(payload: unknown): ParsedTranscriptSegment[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const obj = payload as Record<string, unknown>;
+  const content = obj.content;
+
+  if (typeof content === 'string') {
+    const clean = content.trim();
+    if (!clean) return [];
+    const parsedTs = parseSrtVttOrTimestampTranscript(clean);
+    if (parsedTs.length > 0) return parsedTs;
+    return clean
+      .split(/\n+/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((text, idx) => ({
+        timestampLabel: formatSecondsToHms(idx * 30),
+        seconds: idx * 30,
+        text,
+      }));
+  }
+
+  if (!Array.isArray(content)) return [];
+
+  // Group short ~3s caption chunks into ~30s readable study paragraphs so long 6-12h
+  // lectures stay coherent without creating thousands of micro-fragments.
+  const rawChunks: ParsedTranscriptSegment[] = [];
+  for (const item of content) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const text = String(rec.text || '')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!text) continue;
+    const offsetMs = Number(rec.offset ?? 0);
+    const sec = Math.max(0, Math.floor(Number.isFinite(offsetMs) ? offsetMs / 1000 : 0));
+    rawChunks.push({
+      timestampLabel: formatSecondsToHms(sec),
+      seconds: sec,
+      text,
+    });
+  }
+
+  if (rawChunks.length === 0) return [];
+  const merged: ParsedTranscriptSegment[] = [];
+  let bucketStartSec = rawChunks[0].seconds;
+  let bucketTexts: string[] = [];
+
+  for (const chunk of rawChunks) {
+    if (
+      bucketTexts.length > 0 &&
+      (chunk.seconds - bucketStartSec >= 30 || bucketTexts.join(' ').length >= 420)
+    ) {
+      merged.push({
+        timestampLabel: formatSecondsToHms(bucketStartSec),
+        seconds: bucketStartSec,
+        text: bucketTexts.join(' '),
+      });
+      bucketStartSec = chunk.seconds;
+      bucketTexts = [chunk.text];
+    } else {
+      bucketTexts.push(chunk.text);
+    }
+  }
+  if (bucketTexts.length > 0) {
+    merged.push({
+      timestampLabel: formatSecondsToHms(bucketStartSec),
+      seconds: bucketStartSec,
+      text: bucketTexts.join(' '),
+    });
+  }
+  return merged;
+}
+
+export async function fetchYouTubeDataApiMetadata(videoId: string): Promise<{
+  title?: string;
+  authorName?: string;
+  thumbnailUrl?: string;
+  durationSeconds?: number;
+  chapters: YouTubeChapterCue[];
+  description?: string;
+  verified: boolean;
+}> {
+  const apiKey = (process.env.YOUTUBE_API_KEY || '').trim();
+  if (!apiKey || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+    return { chapters: [], verified: false };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6500);
+  try {
+    const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&id=${encodeURIComponent(
+      videoId
+    )}&key=${encodeURIComponent(apiKey)}`;
+    const resp = await fetch(url, { signal: controller.signal });
+    if (!resp.ok) return { chapters: [], verified: false };
+    const json = (await resp.json()) as {
+      items?: Array<{
+        snippet?: {
+          title?: string;
+          channelTitle?: string;
+          description?: string;
+          thumbnails?: {
+            maxres?: { url?: string };
+            high?: { url?: string };
+            medium?: { url?: string };
+          };
+        };
+        contentDetails?: { duration?: string };
+      }>;
+    };
+    const item = json.items?.[0];
+    if (!item) return { chapters: [], verified: false };
+
+    const description = String(item.snippet?.description || '');
+    return {
+      title: item.snippet?.title?.trim() || undefined,
+      authorName: item.snippet?.channelTitle?.trim() || undefined,
+      thumbnailUrl:
+        item.snippet?.thumbnails?.maxres?.url ||
+        item.snippet?.thumbnails?.high?.url ||
+        item.snippet?.thumbnails?.medium?.url,
+      durationSeconds: item.contentDetails?.duration
+        ? parseIso8601DurationSeconds(item.contentDetails.duration)
+        : undefined,
+      chapters: extractChaptersFromYouTubeDescription(description),
+      description: description || undefined,
+      verified: true,
+    };
+  } catch {
+    return { chapters: [], verified: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function fetchSupadataTranscript(
+  canonicalUrl: string,
+  onProgress?: (stage: string) => void
+): Promise<{
+  segments: ParsedTranscriptSegment[];
+  lang?: string;
+  provider: 'supadata';
+  error?: string;
+}> {
+  const apiKey = (process.env.SUPADATA_API_KEY || '').trim();
+  if (!apiKey) {
+    return { segments: [], provider: 'supadata', error: 'SUPADATA_NOT_CONFIGURED' };
+  }
+
+  const controller = new AbortController();
+  const initialTimer = setTimeout(() => controller.abort(), 22000);
+  try {
+    onProgress?.('Fetching transcript via Supadata AI...');
+    const endpoint = `https://api.supadata.ai/v1/transcript?url=${encodeURIComponent(
+      canonicalUrl
+    )}&text=false&mode=auto`;
+    const resp = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        'x-api-key': apiKey,
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(initialTimer);
+
+    if (!resp.ok) {
+      return {
+        segments: [],
+        provider: 'supadata',
+        error: `SUPADATA_HTTP_${resp.status}`,
+      };
+    }
+
+    let payload = (await resp.json()) as Record<string, any>;
+
+    // For long marathon lectures (6h–12h), Supadata returns { jobId } and processes asynchronously.
+    if (payload && typeof payload.jobId === 'string' && !payload.content) {
+      const supaJobId = payload.jobId;
+      const pollDeadline = Date.now() + 90_000;
+      while (Date.now() < pollDeadline) {
+        onProgress?.('Transcribing marathon audio via Supadata...');
+        await new Promise((r) => setTimeout(r, 2500));
+        const pollResp = await fetch(
+          `https://api.supadata.ai/v1/transcript/${encodeURIComponent(supaJobId)}`,
+          {
+            method: 'GET',
+            headers: {
+              'x-api-key': apiKey,
+              Accept: 'application/json',
+            },
+          }
+        );
+        if (!pollResp.ok) break;
+        const pollData = (await pollResp.json()) as Record<string, any>;
+        if (pollData.status === 'failed') {
+          return {
+            segments: [],
+            provider: 'supadata',
+            error: String(pollData.error || 'SUPADATA_JOB_FAILED'),
+          };
+        }
+        if (pollData.status === 'completed' || pollData.content) {
+          payload = pollData;
+          break;
+        }
+      }
+    }
+
+    const segments = parseSupadataTranscriptResponse(payload);
+    return {
+      segments,
+      lang: typeof payload?.lang === 'string' ? payload.lang : undefined,
+      provider: 'supadata',
+      error: segments.length === 0 ? 'SUPADATA_EMPTY_TRANSCRIPT' : undefined,
+    };
+  } catch (err: any) {
+    clearTimeout(initialTimer);
+    return {
+      segments: [],
+      provider: 'supadata',
+      error: err?.message || 'SUPADATA_REQUEST_FAILED',
+    };
+  }
+}
+
+export async function fetchInnertubeAndroidCaptions(
+  videoId: string
+): Promise<ParsedTranscriptSegment[]> {
+  if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return [];
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const playerRes = await fetch('https://www.youtube.com/youtubei/v1/player', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 14)',
+      },
+      body: JSON.stringify({
+        videoId,
+        context: {
+          client: {
+            clientName: 'ANDROID',
+            clientVersion: '20.10.38',
+            androidSdkVersion: 34,
+            hl: 'en',
+            gl: 'IN',
+          },
+        },
+      }),
+      signal: controller.signal,
+    });
+    if (!playerRes.ok) return [];
+    const data = (await playerRes.json()) as {
+      captions?: {
+        playerCaptionsTracklistRenderer?: {
+          captionTracks?: Array<{
+            baseUrl?: string;
+            languageCode?: string;
+            kind?: string;
+          }>;
+        };
+      };
+    };
+    const tracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+    if (!Array.isArray(tracks) || tracks.length === 0) return [];
+
+    const preferred =
+      tracks.find((t) => t.languageCode?.startsWith('en') && t.kind !== 'asr') ||
+      tracks.find((t) => t.languageCode?.startsWith('en')) ||
+      tracks.find((t) => t.languageCode?.startsWith('hi')) ||
+      tracks[0];
+    if (!preferred?.baseUrl) return [];
+
+    const vttUrl = preferred.baseUrl.includes('fmt=')
+      ? preferred.baseUrl
+      : `${preferred.baseUrl}&fmt=vtt`;
+    const trackRes = await fetch(vttUrl, { signal: controller.signal });
+    if (!trackRes.ok) return [];
+    const trackText = await trackRes.text();
+    return parseSrtVttOrTimestampTranscript(trackText);
   } catch {
     return [];
   } finally {

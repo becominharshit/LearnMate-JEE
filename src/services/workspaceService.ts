@@ -1521,9 +1521,51 @@ export async function ingestYouTubeOnServer(params: {
   url: string;
   transcriptText?: string;
   title?: string;
+  async?: boolean;
 }) {
-  return apiFetchWithAuth('/api/ingest/youtube', params, 'POST', {
-    signal: AbortSignal.timeout(10_000),
+  return apiFetchWithAuth<{
+    status?: string;
+    jobId?: string;
+    job?: Record<string, any>;
+    transcriptText?: string;
+    synthesizedNotes?: Record<string, any>;
+    chapters?: Array<{ timestampLabel: string; seconds: number; title: string }>;
+    durationSeconds?: number;
+    metadata?: { title?: string; authorName?: string | null; thumbnailUrl?: string };
+  }>('/api/ingest/youtube', params, 'POST', {
+    signal: AbortSignal.timeout(params.async ? 20_000 : 35_000),
+  });
+}
+
+export async function pollIngestionJobOnServer(
+  jobId: string,
+  signal?: AbortSignal
+) {
+  return apiFetchWithAuth<{
+    job?: {
+      jobId: string;
+      status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+      progressPct: number;
+      stageMessage?: string;
+      errorCode?: string;
+      errorMessage?: string;
+      result?: Record<string, any>;
+    };
+  }>(`/api/ingest/jobs/${encodeURIComponent(jobId)}`, undefined, 'GET', {
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(12_000)]) : AbortSignal.timeout(12_000),
+  });
+}
+
+export async function synthesizeNotesOnServer(params: {
+  title: string;
+  subject: 'Physics' | 'Chemistry' | 'Mathematics';
+  chapter: string;
+  sourceType: string;
+  rawText: string;
+  chapters?: Array<{ timestampLabel: string; title: string }>;
+}) {
+  return apiFetchWithAuth('/api/ai/synthesize-notes', params, 'POST', {
+    signal: AbortSignal.timeout(45_000),
   });
 }
 

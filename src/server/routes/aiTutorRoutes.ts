@@ -12,6 +12,7 @@ import {
 import { retrieveTopKChunksForStudentPersistent } from '../../services/ingestionJobsService';
 import { escapeXmlText, sanitizeSvgMarkup } from '../../utils/svgSanitizer';
 import { normalizeRasterImageMime } from '../../utils/rasterUploadGuard';
+import { synthesizeStructuredNotesWithGemini } from '../noteSynthesizer';
 
 export const aiTutorRouter = Router();
 
@@ -1337,5 +1338,61 @@ aiTutorRouter.post('/mistake-reteach', async (req: AuthenticatedRequest, res: Re
     });
   } catch (error: any) {
     sendStructuredUpstreamError(res, error, '/api/ai/mistake-reteach', req.requestId);
+  }
+});
+
+// Synthesize concise modular Full Notes (4–8 modules) + 1-page Quick Revision Sheet
+aiTutorRouter.post('/synthesize-notes', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const {
+      title = 'Study Material',
+      subject = 'Physics',
+      chapter = 'General',
+      sourceType = 'text',
+      rawText = '',
+      chapters = [],
+    } = req.body || {};
+
+    const cleanRaw = String(rawText || '').trim();
+    if (cleanRaw.length < 30) {
+      res.status(400).json({
+        errorCode: 'INSUFFICIENT_SOURCE_TEXT',
+        message: 'At least 30 characters of extracted text or transcript are required to structure notes.',
+        requestId: req.requestId,
+      });
+      return;
+    }
+
+    const validSubject: 'Physics' | 'Chemistry' | 'Mathematics' =
+      subject === 'Chemistry' || subject === 'Mathematics' ? subject : 'Physics';
+
+    const synthesized = await synthesizeStructuredNotesWithGemini({
+      title: String(title || chapter),
+      subject: validSubject,
+      chapter: String(chapter || 'General'),
+      sourceType: String(sourceType || 'text'),
+      rawText: cleanRaw,
+      chapters: Array.isArray(chapters)
+        ? chapters
+            .filter((c: any) => c && typeof c.title === 'string')
+            .map((c: any) => ({
+              timestampLabel: String(c.timestampLabel || '00:00'),
+              title: String(c.title),
+            }))
+        : undefined,
+    });
+
+    if (!synthesized) {
+      res.status(502).json({
+        errorCode: 'SYNTHESIS_UNAVAILABLE',
+        message: 'Structured AI note synthesis is temporarily unavailable. Source notes remain saved.',
+        requestId: req.requestId,
+      });
+      return;
+    }
+
+    res.json(synthesized);
+  } catch (error: any) {
+    sendStructuredUpstreamError(res, error, '/api/ai/synthesize-notes', req.requestId);
   }
 });

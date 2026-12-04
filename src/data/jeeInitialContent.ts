@@ -1,6 +1,8 @@
 import { CBTQuestion, QuestionResponseState } from '../utils/jeeEngine';
 import { Preset3DId } from '../components/ThreeSceneCanvas';
 import { EXPANDED_NTA_58_CHAPTERS } from './expandedNta58Chapters';
+import { OFFICIAL_JEE_EXAMS_CATALOG_2020_2026, OfficialExamShiftEntry } from './officialJeeMainShiftsCatalog';
+export type { OfficialExamShiftEntry };
 import {
   buildGroundedMaterialStudyBundle,
   ContentProvenance,
@@ -88,6 +90,8 @@ export interface MaterialStudyBundle {
   extractionQuality?: ExtractionQuality;
   contentHash?: string;
   pages: NotePageData[];
+  chapterQuickNotes?: QuickNotesData;
+  synthesizedByAi?: boolean;
   mindMapNodes: MindMapNodeItem[];
   stickyNotes: StickyNoteData[];
   formulas: FormulaCardEntry[];
@@ -284,208 +288,8 @@ export const INITIAL_CBT_RESPONSES: Record<string, QuestionResponseState> = {
   q1: { status: 'not_answered', selectedOption: null, timeSpentSec: 0 },
 };
 
-export const OFFICIAL_PAPERS_LIST = [
-  {
-    id: 'jee-2026-s1-sh1',
-    paper: 'JEE Main 2026 Session 1 Shift 1 (Jan 22 Morning)',
-    year: '2026',
-    session: 'Session 1',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2026-s1-sh2',
-    paper: 'JEE Main 2026 Session 1 Shift 2 (Jan 24 Evening)',
-    year: '2026',
-    session: 'Session 1',
-    shift: 'Shift 2',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2026-s2-sh1',
-    paper: 'JEE Main 2026 Session 2 Shift 1 (Apr 02 Morning)',
-    year: '2026',
-    session: 'Session 2',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-adv-2026-p1',
-    paper: 'JEE Advanced 2026 Paper 1 (Multi-Choice & Integer)',
-    year: '2026',
-    session: 'Paper 1',
-    shift: 'Morning',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2025-s1-sh1',
-    paper: 'JEE Main 2025 Session 1 Shift 1 (75 Qs · New Pattern)',
-    year: '2025',
-    session: 'Session 1',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2025-s1-sh2',
-    paper: 'JEE Main 2025 Session 1 Shift 2 (Jan 23 Evening)',
-    year: '2025',
-    session: 'Session 1',
-    shift: 'Shift 2',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2025-s2-sh1',
-    paper: 'JEE Main 2025 Session 2 Shift 1 (Apr 04 Morning)',
-    year: '2025',
-    session: 'Session 2',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-adv-2025-p1',
-    paper: 'JEE Advanced 2025 Paper 1 (Multi-Correct & Numerical)',
-    year: '2025',
-    session: 'Paper 1',
-    shift: 'Morning',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-adv-2025-p2',
-    paper: 'JEE Advanced 2025 Paper 2 (Paragraph & Integer)',
-    year: '2025',
-    session: 'Paper 2',
-    shift: 'Afternoon',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2024-s1-sh1',
-    paper: 'JEE Main 2024 Session 1 Shift 1 (Jan 27 Morning)',
-    year: '2024',
-    session: 'Session 1',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2024-s2-sh1',
-    paper: 'JEE Main 2024 Session 2 Shift 1 (Apr 05 Morning)',
-    year: '2024',
-    session: 'Session 2',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2024-s2-sh2',
-    paper: 'JEE Main 2024 Session 2 Shift 2 (Apr 08 Evening)',
-    year: '2024',
-    session: 'Session 2',
-    shift: 'Shift 2',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-adv-2024-p1',
-    paper: 'JEE Advanced 2024 Paper 1 (Multi-Choice & Matrix)',
-    year: '2024',
-    session: 'Paper 1',
-    shift: 'Morning',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2023-s1-sh1',
-    paper: 'JEE Main 2023 Session 1 Shift 1 (Jan 24 Morning)',
-    year: '2023',
-    session: 'Session 1',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2023-s2-sh1',
-    paper: 'JEE Main 2023 Session 2 Shift 1 (Apr 06 Morning)',
-    year: '2023',
-    session: 'Session 2',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-adv-2023-p1',
-    paper: 'JEE Advanced 2023 Paper 1 (Calculus & Electrodynamics)',
-    year: '2023',
-    session: 'Paper 1',
-    shift: 'Morning',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2022-s1-sh1',
-    paper: 'JEE Main 2022 Session 1 Shift 1 (Jun 24 Morning)',
-    year: '2022',
-    session: 'Session 1',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2022-s2-sh2',
-    paper: 'JEE Main 2022 Session 2 Shift 2 (Jul 27 Evening)',
-    year: '2022',
-    session: 'Session 2',
-    shift: 'Shift 2',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-adv-2022-p1',
-    paper: 'JEE Advanced 2022 Paper 1 (Mechanics & Optics)',
-    year: '2022',
-    session: 'Paper 1',
-    shift: 'Morning',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2021-feb-sh1',
-    paper: 'JEE Main 2021 Feb Session Shift 1 (Feb 24 Morning)',
-    year: '2021',
-    session: 'Feb Session',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2021-aug-sh2',
-    paper: 'JEE Main 2021 Aug Session Shift 2 (Aug 26 Evening)',
-    year: '2021',
-    session: 'Aug Session',
-    shift: 'Shift 2',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2020-jan-sh1',
-    paper: 'JEE Main 2020 Jan Session Shift 1 (Jan 07 Morning)',
-    year: '2020',
-    session: 'Jan Session',
-    shift: 'Shift 1',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'jee-2020-sep-sh2',
-    paper: 'JEE Main 2020 Sep Session Shift 2 (Sep 03 Evening)',
-    year: '2020',
-    session: 'Sep Session',
-    shift: 'Shift 2',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'neet-ug-2025-full',
-    paper: 'NEET UG 2025 Full Mock (Physics, Chemistry & Biology • +4/-1)',
-    year: '2025',
-    session: 'Annual',
-    shift: 'Afternoon',
-    chapter: 'All Chapters',
-  },
-  {
-    id: 'bitsat-2025-s1',
-    paper: 'BITSAT 2025 Session 1 Speed CBT (PCM + English & LR • +3/-1)',
-    year: '2025',
-    session: 'Session 1',
-    shift: 'Slot 1',
-    chapter: 'All Chapters',
-  },
-];
+export const OFFICIAL_PAPERS_LIST: OfficialExamShiftEntry[] =
+  OFFICIAL_JEE_EXAMS_CATALOG_2020_2026;
 
 export const CHAPTER_ANALYSIS_DEFAULT = [
   {

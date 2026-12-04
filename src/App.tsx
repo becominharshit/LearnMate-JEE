@@ -349,7 +349,10 @@ export function App() {
               });
             }}
             onOpenCustomTestModal={() => s.setCustomTestModalOpen(true)}
-            onOpenConvertOfflineModal={() => s.setOfflinePaperModalOpen(true)}
+            onOpenConvertOfflineModal={(prefill) => {
+              s.setOfflinePaperPrefill(prefill || null);
+              s.setOfflinePaperModalOpen(true);
+            }}
             convertedTests={s.convertedTests}
             onLaunchConvertedTest={s.handleLaunchConvertedTest}
             onDeleteConvertedTest={s.handleDeleteConvertedTest}
@@ -475,7 +478,12 @@ export function App() {
 
       <OfflineTestToCbtModal
         isOpen={s.offlinePaperModalOpen}
-        onClose={() => s.setOfflinePaperModalOpen(false)}
+        initialTitle={s.offlinePaperPrefill?.initialTitle}
+        initialPattern={s.offlinePaperPrefill?.initialPattern}
+        onClose={() => {
+          s.setOfflinePaperPrefill(null);
+          s.setOfflinePaperModalOpen(false);
+        }}
         onSaveConvertedTest={s.handleSaveConvertedTest}
         onSaveAndStartCbt={async (record) => {
           await s.handleSaveConvertedTest(record);

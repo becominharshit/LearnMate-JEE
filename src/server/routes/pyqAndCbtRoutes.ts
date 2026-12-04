@@ -122,7 +122,35 @@ pyqAndCbtRouter.get('/pyq/questions', (req: Request, res: Response) => {
   });
 });
 
-// 2. Lazy-Loaded PYQ JSON Pack Endpoint (/api/pyq/packs/:packId) — STRIPS ANSWER KEYS
+// 2. Lazy-Loaded Official Papers Manifest (/api/pyq/manifest)
+pyqAndCbtRouter.get('/pyq/manifest', (_req: Request, res: Response) => {
+  const manifestPath = path.resolve(
+    process.cwd(),
+    'public',
+    'pyq-packs',
+    'official-papers-manifest.json'
+  );
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+      res.json({
+        version: Number(parsed?.version || 1),
+        updatedAt: parsed?.updatedAt || new Date().toISOString(),
+        papers: Array.isArray(parsed?.papers) ? parsed.papers : [],
+      });
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  res.json({
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    papers: [],
+  });
+});
+
+// 2b. Lazy-Loaded PYQ JSON Pack Endpoint (/api/pyq/packs/:packId) — STRIPS ANSWER KEYS
 pyqAndCbtRouter.get('/pyq/packs/:packId', (req: Request, res: Response) => {
   const rawPackId = String(req.params.packId || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const publicPacksDir = path.resolve(process.cwd(), 'public', 'pyq-packs');
@@ -187,16 +215,24 @@ pyqAndCbtRouter.get('/pyq/packs/:packId', (req: Request, res: Response) => {
     return;
   }
 
-  res.json({
-    packId: rawPackId || 'jee-main-mock-75',
-    title: 'JEE Main 2027 Blueprint 75-Q Practice Simulator Pack',
-    isPartialArchive: true,
-    answerKeysStripped: true,
-    keyVersion: AUTHORITATIVE_KEY_VERSION,
-    archiveNote:
-      '75-question blueprint drill combining curated reference problems and LearnMate Original practice variants.',
-    questionCount: CBT_MOCK_QUESTIONS.length,
-    questions: CBT_MOCK_QUESTIONS.map(stripQuestionAnswerKeys),
+  if (!rawPackId || rawPackId === 'jee-main-mock-75') {
+    res.json({
+      packId: rawPackId || 'jee-main-mock-75',
+      title: 'JEE Main 2027 Blueprint 75-Q Practice Simulator Pack',
+      isPartialArchive: true,
+      answerKeysStripped: true,
+      keyVersion: AUTHORITATIVE_KEY_VERSION,
+      archiveNote:
+        '75-question blueprint drill combining curated reference problems and LearnMate Original practice variants.',
+      questionCount: CBT_MOCK_QUESTIONS.length,
+      questions: CBT_MOCK_QUESTIONS.map(stripQuestionAnswerKeys),
+    });
+    return;
+  }
+
+  res.status(404).json({
+    errorCode: 'PACK_NOT_FOUND',
+    message: `Official paper pack "${rawPackId}" has not been ingested yet. Upload its NTA PDF via Convert Offline Test -> CBT or run npm run extract:official-pdf.`,
   });
 });
 
