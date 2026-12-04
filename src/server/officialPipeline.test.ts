@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   crossVerifyExtractedQuestionsWithOfficialKey,
   upsertOfficialPaperManifest,
 } from './officialPdfExtractorUtils';
 import { normalizeSynthesizedNotesPayload } from './noteSynthesizer';
+import { resolveServerAnswerKey, type AuthoritativeKeyEntry } from './data/authoritativeAnswerKeys';
+import { gradeCbtAttemptOnServer } from './coreStudyEngine';
 
 process.env.LEARNMATE_SKIP_AUTO_LISTEN = 'true';
 const { createLearnMateExpressApp } = await import('../../server');
@@ -155,6 +159,17 @@ test('GET /api/pyq/manifest returns manifest JSON and un-ingested packId returns
     const manifestJson = (await manifestResp.json()) as { version?: number; papers?: unknown[] };
     assert.equal(typeof manifestJson.version, 'number');
     assert.equal(Array.isArray(manifestJson.papers), true);
+    assert.equal((manifestJson.papers || []).length >= 24, true);
+
+    const advPackResp = await fetch(`${baseUrl}/api/pyq/packs/jee-adv-2024-p1`);
+    assert.equal(advPackResp.status, 200);
+    const advPackJson = (await advPackResp.json()) as {
+      answerKeysStripped?: boolean;
+      questions?: Array<Record<string, unknown>>;
+    };
+    assert.equal(advPackJson.answerKeysStripped, true);
+    assert.equal((advPackJson.questions || []).length > 0, true);
+    assert.equal('correctIndex' in (advPackJson.questions?.[0] || {}), false);
 
     const missingPackResp = await fetch(`${baseUrl}/api/pyq/packs/jee-2021-jul-jul25-sh2`);
     assert.equal(missingPackResp.status, 404);
@@ -163,4 +178,86 @@ test('GET /api/pyq/manifest returns manifest JSON and un-ingested packId returns
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test('resolveServerAnswerKey and gradeCbtAttemptOnServer grade ingested 2020-2026 questions including numericalTolerance ranges', () => {
+  const keysPath = path.resolve(process.cwd(), 'src/server/data/ingestedPyqKeys.json');
+  const keys = JSON.parse(fs.readFileSync(keysPath, 'utf-8')) as AuthoritativeKeyEntry[];
+  assert.equal(keys.length, 982);
+
+  // Verify JEE Advanced 2020 Paper 1 key lookup
+  const advKey = resolveServerAnswerKey('iit-2020_p1_mathematics_q01');
+  assert.ok(advKey);
+  assert.equal(advKey!.correctIndex, 3);
+
+  // Verify JEE Main 2025 S1 Math pack first question key lookup
+  const mainPackPath = path.resolve(process.cwd(), 'public/pyq-packs/jee-2025-s1-sh1.json');
+  const mainPack = JSON.parse(fs.readFileSync(mainPackPath, 'utf-8')) as {
+    questions: Array<{ id: string; subject: string }>;
+  };
+  assert.equal(mainPack.questions.length, 25);
+  const firstMainKey = resolveServerAnswerKey(mainPack.questions[0].id);
+  assert.ok(firstMainKey, `Expected server answer key for ${mainPack.questions[0].id}`);
+
+  // Verify numericalTolerance range grading on a real ingested JEE Advanced question
+  const tolEntry = keys.find(
+    (k) =>
+      typeof k.numericalAnswer === 'number' &&
+      typeof k.numericalTolerance === 'number' &&
+      k.numericalTolerance > 0
+  );
+  assert.ok(tolEntry, 'Expected at least one ingested question with positive numericalTolerance');
+
+  const inToleranceVal = tolEntry!.numericalAnswer! + tolEntry!.numericalTolerance! * 0.5;
+  const outToleranceVal = tolEntry!.numericalAnswer! + tolEntry!.numericalTolerance! + 1.5;
+
+  const clientQ = {
+    id: tolEntry!.id,
+    number: tolEntry!.number,
+    subject: tolEntry!.subject,
+    section: (tolEntry!.section || 'Section B') as 'Section A' | 'Section B',
+    chapter: tolEntry!.chapter,
+    stem: tolEntry!.stem,
+    options: tolEntry!.options,
+    correctIndex: -1,
+    explanation: '',
+    examType: tolEntry!.examType || ('JEE Advanced' as const),
+    examVersion: tolEntry!.examVersion,
+    advancedFormat: tolEntry!.advancedFormat,
+  };
+
+  assert.equal(resolveServerAnswerKey(tolEntry!.id)?.numericalTolerance, tolEntry!.numericalTolerance);
+
+  const passGrade = gradeCbtAttemptOnServer({
+    attemptType: 'official_mock',
+    examMode: 'JEE Advanced',
+    questions: [clientQ],
+    responses: {
+      [tolEntry!.id]: {
+        status: 'answered',
+        selectedOption: null,
+        numericalValue: String(inToleranceVal),
+        timeSpentSec: 45,
+      },
+    },
+  });
+  assert.equal(passGrade.summary.correctCount, 1);
+  assert.equal(passGrade.summary.questionDetails[0].isCorrect, true);
+  assert.equal(passGrade.questionSolutions[tolEntry!.id]?.numericalAnswer, tolEntry!.numericalAnswer);
+
+  const failGrade = gradeCbtAttemptOnServer({
+    attemptType: 'official_mock',
+    examMode: 'JEE Advanced',
+    questions: [clientQ],
+    responses: {
+      [tolEntry!.id]: {
+        status: 'answered',
+        selectedOption: null,
+        numericalValue: String(outToleranceVal),
+        timeSpentSec: 45,
+      },
+    },
+  });
+  assert.equal(failGrade.summary.correctCount, 0);
+  assert.equal(failGrade.summary.questionDetails[0].isCorrect, false);
 });

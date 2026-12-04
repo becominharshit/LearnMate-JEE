@@ -160,3 +160,69 @@ test('OFFICIAL_JEE_EXAMS_CATALOG_2020_2026 covers every year 2020-2026, all 2021
   const catalogJson = JSON.stringify(OFFICIAL_JEE_EXAMS_CATALOG_2020_2026);
   assert.equal(/"correctIndex"|"numericalAnswer"/.test(catalogJson), false);
 });
+
+test('official-papers-manifest.json registers all 24 open-licensed 2020-2026 packs with zero client answer keys', () => {
+  const manifestPath = path.resolve(process.cwd(), 'public/pyq-packs/official-papers-manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as {
+    version: number;
+    papers: Array<{
+      paperId: string;
+      examType: string;
+      questionCount: number;
+      answerKeysStripped: boolean;
+      coverageNote?: string;
+      license?: string;
+    }>;
+  };
+
+  assert.equal(manifest.papers.length >= 24, true, `Expected >=24 manifest papers, got ${manifest.papers.length}`);
+  const manifestIds = new Set(manifest.papers.map((p) => p.paperId));
+
+  // Verify all 14 JEE Advanced papers (2020-2026 P1 & P2)
+  for (const year of [2020, 2021, 2022, 2023, 2024, 2025, 2026]) {
+    assert.equal(manifestIds.has(`jee-adv-${year}-p1`), true, `Missing manifest entry jee-adv-${year}-p1`);
+    assert.equal(manifestIds.has(`jee-adv-${year}-p2`), true, `Missing manifest entry jee-adv-${year}-p2`);
+  }
+
+  // Verify all 10 JEE Main 2025 Session 1 Math shifts
+  const expected2025S1 = [
+    'jee-2025-s1-sh1',
+    'jee-2025-s1-sh2',
+    'jee-2025-s1-jan23-sh1',
+    'jee-2025-s1-jan23-sh2',
+    'jee-2025-s1-jan24-sh1',
+    'jee-2025-s1-jan24-sh2',
+    'jee-2025-s1-jan28-sh1',
+    'jee-2025-s1-jan28-sh2',
+    'jee-2025-s1-jan29-sh1',
+    'jee-2025-s1-jan29-sh2',
+  ];
+  for (const id of expected2025S1) {
+    assert.equal(manifestIds.has(id), true, `Missing manifest entry ${id}`);
+  }
+
+  let totalQuestions = 0;
+  for (const entry of manifest.papers) {
+    const packPath = path.resolve(process.cwd(), 'public/pyq-packs', `${entry.paperId}.json`);
+    assert.equal(fs.existsSync(packPath), true, `Missing client pack file for ${entry.paperId}`);
+
+    const pack = JSON.parse(fs.readFileSync(packPath, 'utf-8')) as {
+      answerKeysStripped?: boolean;
+      provenanceType?: string;
+      questions: Array<Record<string, unknown>>;
+    };
+    assert.equal(pack.answerKeysStripped, true);
+    assert.equal(pack.provenanceType, 'VERIFIED_OFFICIAL_PYQ');
+    assert.equal(pack.questions.length, entry.questionCount, `Question count mismatch in ${entry.paperId}`);
+    totalQuestions += pack.questions.length;
+
+    for (const q of pack.questions) {
+      assert.equal('correctIndex' in q, false, `Client pack ${entry.paperId} leaked correctIndex`);
+      assert.equal('correctIndices' in q, false, `Client pack ${entry.paperId} leaked correctIndices`);
+      assert.equal('numericalAnswer' in q, false, `Client pack ${entry.paperId} leaked numericalAnswer`);
+      assert.equal('explanation' in q, false, `Client pack ${entry.paperId} leaked explanation`);
+    }
+  }
+
+  assert.equal(totalQuestions, 982, `Expected 982 total ingested official questions, got ${totalQuestions}`);
+});

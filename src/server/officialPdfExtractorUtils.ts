@@ -11,6 +11,8 @@ export interface OfficialPaperManifestEntry {
   verifiedCount: number;
   needsReviewCount: number;
   provenanceType: 'VERIFIED_OFFICIAL_PYQ' | 'RECONSTRUCTED_WITH_SOURCE';
+  coverageNote?: string;
+  license?: string;
   officialSourceUrl?: string;
   ingestedAtIso: string;
 }

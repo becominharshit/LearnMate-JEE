@@ -2533,7 +2533,7 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
 
                           {manifestEntry ? (
                             <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 tabular-nums">
-                              Verified Official Paper · {manifestEntry.questionCount} Qs
+                              {manifestEntry.coverageNote || `Verified Official Paper · ${manifestEntry.questionCount} Qs`}
                             </span>
                           ) : convertedMatch ? (
                             <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500/10 border border-emerald-500/25 text-emerald-700 dark:text-emerald-300 tabular-nums">
@@ -2577,8 +2577,24 @@ export const PracticeDashboardView: React.FC<PracticeViewProps> = ({
                               onClick={() => void handleLaunchManifestOfficialPaper(paperItem, 'cbt')}
                               className="px-3.5 py-2 rounded-lg bg-[#00A86B] hover:bg-[#059669] text-white text-xs font-semibold cursor-pointer transition-colors"
                             >
-                              {isLaunching ? 'Loading PDF Pack...' : `Launch Official CBT (${manifestEntry.questionCount} Qs) →`}
+                              {isLaunching ? 'Loading Official Pack...' : `Launch Official CBT (${manifestEntry.questionCount} Qs) →`}
                             </button>
+                            {onOpenConvertOfflineModal &&
+                              manifestEntry.coverageNote &&
+                              /Math\s*·/i.test(manifestEntry.coverageNote) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenConvertOfflineModal({
+                                      initialTitle: paperItem.paper,
+                                      initialPattern: importPattern,
+                                    })
+                                  }
+                                  className="px-3 py-2 rounded-lg border border-[#00A86B]/30 bg-[#00A86B]/10 hover:bg-[#00A86B]/15 text-xs font-semibold text-[#00A86B] cursor-pointer transition-colors"
+                                >
+                                  + Full NTA PDF
+                                </button>
+                              )}
                           </>
                         ) : convertedMatch && onLaunchConvertedTest ? (
                           <>

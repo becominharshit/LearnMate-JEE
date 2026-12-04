@@ -16,6 +16,8 @@ export interface OfficialPaperManifestItem {
   verifiedCount: number;
   needsReviewCount: number;
   provenanceType: 'VERIFIED_OFFICIAL_PYQ' | 'RECONSTRUCTED_WITH_SOURCE';
+  coverageNote?: string;
+  license?: string;
   officialSourceUrl?: string;
   ingestedAtIso: string;
 }
@@ -96,6 +98,8 @@ export async function fetchOfficialShiftPack(
       provenanceType: q.provenanceType || 'VERIFIED_OFFICIAL_PYQ',
       verificationStatus: q.verificationStatus,
       hasDiagramReference: Boolean(q.hasDiagramReference),
+      diagramImageUrl: q.diagramImageUrl,
+      sourcePageNumber: q.sourcePageNumber,
       sourceUrl: q.sourceUrl,
       answerKeyVersion: q.answerKeyVersion,
     }));

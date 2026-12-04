@@ -197,6 +197,8 @@ export function createHelmetMiddleware() {
           'https://i.ytimg.com',
           'https://*.googleusercontent.com',
           'https://www.gstatic.com',
+          'https://huggingface.co',
+          'https://*.hf.co',
         ],
         mediaSrc: ["'self'", 'data:', 'blob:'],
         connectSrc: [

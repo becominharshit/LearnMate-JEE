@@ -347,6 +347,7 @@ export function gradeCbtAttemptOnServer(params: {
             correctIndex: entry.correctIndex,
             correctIndices: entry.correctIndices,
             numericalAnswer: entry.numericalAnswer,
+            numericalTolerance: entry.numericalTolerance,
             explanation: entry.explanation,
           };
         });
@@ -381,6 +382,7 @@ export function gradeCbtAttemptOnServer(params: {
       correctIndex: authEntry.correctIndex,
       correctIndices: authEntry.correctIndices,
       numericalAnswer: authEntry.numericalAnswer,
+      numericalTolerance: authEntry.numericalTolerance,
       explanation: authEntry.explanation,
     };
   });
